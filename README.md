@@ -76,21 +76,48 @@ under the `gosumarchy.surv` id:
 `name` and `url` are required per camera; `did` / `model` / `thumbnailUrl` are
 used for Xiaomi cloud cameras.
 
-## Multi-vendor roadmap
+## Multi-vendor support
 
-Xiaomi cloud is the first fully integrated vendor. Surv's design is
-source-agnostic — everything becomes an RTSP stream in go2rtc — so adding a
-vendor mostly means "get an RTSP URL." Planned adapters:
+Surv treats **go2rtc as the vendor boundary**: every camera, regardless of
+brand, is registered with the local go2rtc hub via a source string
+(`PUT /api/streams?name=…&src=…`), and the panel always plays and snapshots
+by that name. Adding a vendor means adding a go2rtc source, not Surv code.
 
-- **Generic RTSP / ONVIF** — works today with any camera that exposes RTSP.
-- **Reolink, Hikvision, Dahua, Amcrest, Tapo** — native RTSP; add by URL
-  (ONVIF auto-discovery proposed).
-- **Wyze** — via `go2rtc`'s `wyze:` source (ffmpeg/API bridge).
-- **Frigate / Home Assistant** — pull streams from a Frigate or HA media
-  source and surface them as cameras.
+The Add Camera form has three providers:
 
-See the [issue tracker](https://github.com/gosumarchy/omarchy-surv/issues) to
-track or request a vendor.
+| Provider   | Fields                        | Works with |
+| ---------- | ----------------------------- | ---------- |
+| Xiaomi QR  | Device ID + Model             | Mi Home ecosystem cameras: QR account sign-in + micam relay for cameras without LAN RTSP (TUTK P2P). In-panel discovery from the cloud account. |
+| RTSP       | RTSP URL (+ optional snapshot)| Any camera exposing LAN RTSP after its app's QR pairing: **Reolink, Hikvision, Dahua, Amcrest, TP-Link Tapo/Kasa, Imou, Uniview**… |
+| go2rtc     | Any go2rtc source string      | Cloud-locked brands go2rtc reverse-engineered: **Tuya/Smart Life** (`tuya:`), **Wyze** (`wyze:`), **Ring** (`ring:`), **Google Nest** (`nest:`), **Apple HomeKit cameras — Aqara, Eufy, Eve** (`homekit:`), **Roborock** (`roborock:`), **DoorBird** (`doorbird:`), **Hikvision ISAPI** (`isapi:`), **Dahua DVRIP** (`dvrip:`), **Home Assistant imports** (`has:`) — plus `onvif://` discovery and `ffmpeg:` fallback. |
+
+Two-way audio works through go2rtc on the brands it supports (xiaomi, tuya,
+wyze, tapo, ring, isapi, dvrip, roborock, doorbird, webrtc).
+
+### QR-pairing and what "supports QR login" means here
+
+Most camera vendors use a QR code to pair the *device* to your *vendor app*
+(Tapo, Kasa, Tuya/Smart Life, Imou, Reolink, Eufy, Wyze, Ring, Aqara…). That
+pairing happens in the vendor's own app; afterwards Surv reaches the camera
+through whichever path it exposes:
+
+1. **Pairing exposes LAN RTSP** (Tapo, Reolink, Hikvision, Dahua, Imou, …) →
+   add as the **RTSP** provider. Nothing else needed.
+2. **Cloud-only, go2rtc-native protocol** (Tuya, Wyze, Ring, Nest, HomeKit
+   cameras, Roborock) → add as the **go2rtc** provider with that source
+   scheme (credentials per go2rtc's docs for the source).
+3. **Cloud-only, community bridge** (Eufy → `eufy-security-mqtt`, Ring →
+   `ring-mqtt`) → run the bridge and add its published RTSP/WebRTC as a
+   **go2rtc** source.
+4. **Xiaomi / Mi Home** — the native first-class flow, with in-panel QR
+   *account* sign-in (micam), because many Xiaomi models lack LAN RTSP.
+
+## Languages
+
+Catalogs ship for English, German, Spanish, Brazilian Portuguese, and Danish,
+and follow the language picked under Setup > Region > Language live. Any other
+language falls back to English per string — contribute a file in `i18n/`
+(Omarchy's locale list: `default/i18n/locales.json`).
 
 ## Repo layout
 
@@ -99,7 +126,7 @@ track or request a vendor.
 | `manifest.json`     | Omarchy plugin manifest (schema v1, `bar-widget`)   |
 | `CameraWidget.qml`  | The widget, panel, QR sign-in, and go2rtc orchestration |
 | `omarchy-cameras.svg` | Panel branding graphic                            |
-| `i18n/en.json`      | UI strings; add more language files alongside       |
+| `i18n/`             | UI strings per language (en, de, es, pt-BR, da)     |
 | `LICENSE`           | MIT                                                 |
 
 ## License

@@ -30,6 +30,11 @@ Panel {
   readonly property color dim: Qt.darker(foreground, 1.55)
   readonly property string fontFamily: bar ? bar.fontFamily : Style.font.family
 
+  Commons.Translations {
+    id: strings
+    directory: Qt.resolvedUrl("i18n")
+  }
+
   // === CONFIG ===
   readonly property int refreshIntervalSec: Math.max(10, setting("refreshIntervalSec", 30))
   readonly property string go2rtcApiUrl: "http://127.0.0.1:1984/api"
@@ -201,47 +206,105 @@ Panel {
   }
 
   // === CAMERA MANAGEMENT ===
+  // Provider model — everything ultimately registers as a go2rtc stream:
+  //   cloud  Xiaomi Mi Home (DID + micam relay; QR account sign-in)
+  //   rtsp   direct RTSP URL on the LAN
+  //   source any go2rtc-native scheme (tuya:, wyze:, ring:, homekit:,
+  //          nest:, tapo:, kasa:, roborock:, isapi:, dvrip:, onvif:, ...)
+  // so QR-paired vendor clouds work wherever go2rtc speaks the protocol.
   function startAddCamera() {
     confirmingDelete = -1
-    editing = { mode: "add", name: "", url: "", did: "", model: "", thumbnailUrl: "", useCloud: true }
+    editing = { mode: "add", name: "", url: "", did: "", model: "", thumbnailUrl: "",
+                provider: "cloud", source: "", useCloud: true }
   }
   function startEditCamera(index) {
     var cam = cameras[index]
     if (!cam) return
     confirmingDelete = -1
+    var provider = String(cam.provider || (cam.did ? "cloud" : "rtsp"))
     editing = {
-      mode: "edit", index: index,
-      name: cam.name || "", url: cam.url || "",
+      mode: "edit", index: index, provider: provider,
+      name: cam.name || "",
+      // Raw source wins over the derived hub URL for RTSP cameras.
+      url: provider === "rtsp" ? String(cam.source || cam.url || "") : String(cam.url || ""),
       did: cam.did || "", model: cam.model || "",
       thumbnailUrl: cam.thumbnailUrl || "",
-      useCloud: !!cam.did
+      source: cam.source || "",
+      useCloud: provider === "cloud"
     }
   }
   function cancelEdit() { editing = null }
 
+  function editingValid() {
+    if (!editing) return false
+    var name = String(editing.name || "").trim()
+    if (!name) return false
+    var provider = editing.provider || (editing.useCloud ? "cloud" : "rtsp")
+    if (provider === "cloud") return String(editing.did || "").trim().length > 0
+    if (provider === "source") return String(editing.source || "").trim().length > 0
+    return String(editing.url || "").trim().length > 0
+  }
+
   function commitEdit() {
     if (!editing) return
     var name = String(editing.name).trim()
-    var url = String(editing.url).trim()
+    var provider = editing.provider || (editing.useCloud ? "cloud" : "rtsp")
+    var url = String(editing.url || "").trim()
     var did = String(editing.did || "").trim()
     var model = String(editing.model || "").trim()
     var thumb = String(editing.thumbnailUrl || "").trim()
-    if (!name || !url) return
+    var source = String(editing.source || "").trim()
+    if (!name) return
 
-    var cam = { name: name, url: url, did: did, model: model, thumbnailUrl: thumb }
+    // go2rtc source string for this camera, and whether the micam relay
+    // (Xiaomi only) needs starting.
+    var src = ""
+    var camDid = ""
+    var camModel = ""
+    var camSource = ""
+    if (provider === "cloud") {
+      if (!did) return
+      src = "xiaomi://x?did=" + did + (model ? "&model=" + model : "")
+      camDid = did
+      camModel = model
+    } else if (provider === "source") {
+      if (!source) return
+      src = source
+      camSource = source
+    } else {
+      if (!url) return
+      src = url
+      camSource = url
+      provider = "rtsp"
+    }
+
+    // Streams are addressed by name through the go2rtc hub, so snapshots
+    // and playback URLs are derived — same for every provider.
+    var cam = {
+      name: name,
+      url: go2rtcRtspBase + encodeURIComponent(name),
+      did: camDid,
+      model: camModel,
+      thumbnailUrl: thumb.length > 0 ? thumb
+          : go2rtcApiUrl + "/frame.jpeg?src=" + encodeURIComponent(name),
+      provider: provider,
+      source: camSource
+    }
     var list = cameras.slice()
-    if (editing.mode === "add") list.push(cam)
-    else list[editing.index] = cam
+    var wasAdd = editing.mode === "add"
+    if (wasAdd)
+      list.push(cam)
+    else
+      list[editing.index] = cam
     cameras = list
     persist()
-    var wasAdd = editing.mode === "add"
     editing = null
 
-    // Register stream in go2rtc for a newly-added cloud camera
-    if (wasAdd && did && go2rtcRunning) {
-      var u = go2rtcApiUrl + "/streams?name=" + encodeURIComponent(name) + "&src=" + encodeURIComponent("xiaomi://x?did=" + did + "&model=" + model)
-      Quickshell.execDetached(["curl", "-s", "-m", "5", "-X", "PUT", u])
-      if (micamAuthenticated) startMicamService(did, name)
+    if (go2rtcRunning && src) {
+      addStreamProc.currentName = name
+      addStreamProc.currentSrc = src
+      addStreamProc.currentDid = camDid
+      addStreamProc.running = true
     }
   }
 
@@ -905,7 +968,9 @@ Panel {
     active: cameras.length === 0
     activeColor: root.urgent
     dimmed: cameras.length === 0
-    tooltipText: cameras.length === 0 ? "No cameras configured" : cameras.length + " camera(s)"
+    tooltipText: cameras.length === 0
+        ? strings.t("tooltip.noCameras")
+        : strings.tn("panel.count", cameras.length).arg(Commons.I18n.formatNumber(cameras.length))
     onPressed: function(code) {
       if (code === Qt.MiddleButton) root.refreshSnapshots()
       else root.toggle()
@@ -976,15 +1041,15 @@ Panel {
               spacing: Style.space(2)
               width: parent.width - Style.space(44) - Style.space(10)
               Text {
-                textFormat: Text.PlainText; text: "Cameras"
+                textFormat: Text.PlainText; text: strings.t("panel.title")
                 color: root.foreground; font.family: root.fontFamily
                 font.pixelSize: Style.font.subtitle; font.bold: true
               }
               Text {
                 textFormat: Text.PlainText
-                text: cameras.length + " camera(s) • " +
-                      (root.micamAuthenticated ? "relay ✓" : "relay off") + " • " +
-                      (root.go2rtcRunning ? "go2rtc ✓" : "go2rtc off")
+                text: strings.tn("panel.count", cameras.length).arg(Commons.I18n.formatNumber(cameras.length)) + " • " +
+                      (root.micamAuthenticated ? strings.t("panel.relayOn") : strings.t("panel.relayOff")) + " • " +
+                      (root.go2rtcRunning ? strings.t("panel.go2rtcOn") : strings.t("panel.go2rtcOff"))
                 color: root.dim; font.family: root.fontFamily
                 font.pixelSize: Style.font.caption
               }
@@ -1016,13 +1081,13 @@ Panel {
               spacing: Style.space(10)
 
               Text {
-                textFormat: Text.PlainText; text: "󰌑  Sign in with Xiaomi"
+                textFormat: Text.PlainText; text: "󰌑  " + strings.t("banner.qr")
                 color: root.accent; font.family: root.fontFamily
                 font.pixelSize: Style.font.body; font.bold: true
               }
               Text {
                 textFormat: Text.PlainText
-                text: "Scan with the Mi Home app to enable cloud relay. No password, no browser."
+                text: strings.t("banner.qrHint")
                 color: root.dim; font.family: root.fontFamily
                 font.pixelSize: Style.font.caption; wrapMode: Text.WordWrap
                 width: qrCardCol.width
@@ -1051,14 +1116,14 @@ Panel {
               Button {
                 width: parent.width
                 visible: !root.qrWaiting
-                text: "Sign in via QR"; iconText: "󰒍"
+                text: strings.t("banner.qrButton"); iconText: "󰒍"
                 bordered: true; foreground: root.foreground
                 onClicked: root.startQrLogin()
               }
               Button {
                 width: parent.width
                 visible: root.qrWaiting
-                text: "Cancel"; iconText: "󰜽"; foreground: root.urgent
+                text: strings.t("banner.cancel"); iconText: "󰜽"; foreground: root.urgent
                 onClicked: root.cancelQrLogin()
               }
             }
@@ -1120,7 +1185,7 @@ Panel {
                   anchors.left: parent.left
                   anchors.verticalCenter: parent.verticalCenter
                   textFormat: Text.PlainText
-                  text: root.editing && root.editing.mode === "edit" ? "Edit Camera" : "Add Camera"
+                  text: root.editing && root.editing.mode === "edit" ? strings.t("form.titleEdit") : strings.t("form.titleAdd")
                   color: root.foreground; font.family: root.fontFamily
                   font.pixelSize: Style.font.body; font.bold: true
                 }
@@ -1128,62 +1193,88 @@ Panel {
                   id: closeBtn
                   anchors.right: parent.right
                   anchors.verticalCenter: parent.verticalCenter
-                  glyph: "󰅖"; tooltip: "Cancel"
+                  glyph: "󰅖"; tooltip: strings.t("tooltip.cancel")
                   iconColor: root.dim
                   onTriggered: root.cancelEdit()
                 }
               }
 
-              // Source switch (add mode only)
+              // Provider switch (add mode only; editing keeps its provider)
               Segmented {
                 visible: root.editing && root.editing.mode === "add"
                 anchors.horizontalCenter: parent.horizontalCenter
-                index: root.editing && !root.editing.useCloud ? 1 : 0
-                items: ["Cloud", "RTSP URL"]
+                index: ["cloud", "rtsp", "source"].indexOf(
+                    root.editing ? root.editing.provider : "cloud")
+                items: [strings.t("form.providerCloud"),
+                        strings.t("form.providerRtsp"),
+                        strings.t("form.providerSource")]
                 onActivated: function(i) {
-                  if (root.editing) { root.editing.useCloud = (i === 0); root.editing = root.editing }
+                  if (root.editing) {
+                    root.editing.provider = ["cloud", "rtsp", "source"][i]
+                    root.editing.useCloud = (i === 0)
+                    root.editing = root.editing
+                  }
                 }
               }
 
               FormField {
-                label: "Name"
-                placeholder: "Front Door"
+                label: strings.t("form.name")
+                placeholder: strings.t("form.namePlaceholder")
                 text: root.editing ? root.editing.name : ""
                 onEdited: function(t) { if (root.editing) { root.editing.name = t; root.editing = root.editing } }
               }
 
               // Cloud: DID + Model side by side to keep the card short
               Row {
-                visible: root.editing && root.editing.useCloud
+                visible: root.editing && root.editing.provider === "cloud"
                 width: parent.width
                 spacing: Style.space(8)
                 FormField {
                   fixedWidth: (parent.width - Style.space(8)) / 2
-                  label: "Device ID (DID)"
+                  label: strings.t("form.did")
                   placeholder: "1107253535"
                   text: root.editing ? root.editing.did : ""
                   onEdited: function(t) { if (root.editing) { root.editing.did = t; root.editing = root.editing } }
                 }
                 FormField {
                   fixedWidth: (parent.width - Style.space(8)) / 2
-                  label: "Model (optional)"
+                  label: strings.t("form.model")
                   placeholder: "mxiang.camera.c301"
                   text: root.editing ? root.editing.model : ""
                   onEdited: function(t) { if (root.editing) { root.editing.model = t; root.editing = root.editing } }
                 }
               }
 
-              // RTSP: URL first, snapshot optional
               FormField {
-                visible: root.editing && !root.editing.useCloud
-                label: "RTSP URL"
+                visible: root.editing && root.editing.provider === "rtsp"
+                label: strings.t("form.rtspUrl")
                 placeholder: "rtsp://host:554/stream"
                 text: root.editing ? root.editing.url : ""
                 onEdited: function(t) { if (root.editing) { root.editing.url = t; root.editing = root.editing } }
               }
+
+              // Any go2rtc-native source: QR-paired vendor clouds included
               FormField {
-                visible: root.editing && !root.editing.useCloud
-                label: "Snapshot URL (optional)"
+                visible: root.editing && root.editing.provider === "source"
+                label: strings.t("form.source")
+                placeholder: "tuya:Living room"
+                text: root.editing ? root.editing.source : ""
+                onEdited: function(t) { if (root.editing) { root.editing.source = t; root.editing = root.editing } }
+              }
+              Text {
+                visible: root.editing && root.editing.provider === "source"
+                width: parent.width
+                textFormat: Text.PlainText
+                text: strings.t("form.sourceHint")
+                color: Qt.alpha(root.dim, 0.85)
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.caption; wrapMode: Text.WordWrap
+              }
+
+              // Snapshot stays optional: go2rtc can frame-grab by name anyway.
+              FormField {
+                visible: root.editing && root.editing.provider !== "cloud"
+                label: strings.t("form.snapshot")
                 placeholder: "http://host/snapshot.jpg"
                 text: root.editing ? root.editing.thumbnailUrl : ""
                 onEdited: function(t) { if (root.editing) { root.editing.thumbnailUrl = t; root.editing = root.editing } }
@@ -1194,20 +1285,15 @@ Panel {
                 spacing: Style.space(8)
                 Button {
                   width: (parent.width - Style.space(8)) / 2
-                  text: "Cancel"; iconText: "󰜽"; foreground: root.dim
+                  text: strings.t("banner.cancel"); iconText: "󰜽"; foreground: root.dim
                   onClicked: root.cancelEdit()
                 }
                 Button {
                   width: (parent.width - Style.space(8)) / 2
-                  text: root.editing && root.editing.mode === "edit" ? "Save" : "Add"
+                  text: root.editing && root.editing.mode === "edit" ? strings.t("form.save") : strings.t("form.add")
                   iconText: "󰄬"; bordered: true; foreground: root.foreground
-                  enabled: root.editing && root.editing.name.length > 0 && root.editing.url.length > 0
-                  onClicked: {
-                    // For cloud cameras, synthesize URL from name if empty
-                    if (root.editing && root.editing.useCloud && !root.editing.url)
-                      root.editing.url = root.go2rtcRtspBase + encodeURIComponent(root.editing.name || "")
-                    root.commitEdit()
-                  }
+                  enabled: root.editingValid()
+                  onClicked: root.commitEdit()
                 }
               }
             }
@@ -1217,11 +1303,11 @@ Panel {
           Banner {
             visible: root.confirmingDelete >= 0
             width: parent.width
-            text: "Delete " + (cameras[confirmingDelete] ? cameras[confirmingDelete].name : "this camera") + "?"
+            text: strings.t("banner.delete").arg(cameras[confirmingDelete] ? cameras[confirmingDelete].name : strings.t("banner.thisCamera"))
             tint: root.urgent
             actions: [
-              { label: "Cancel", onClicked: root.cancelDelete() },
-              { label: "Delete", primary: true, onClicked: root.confirmDelete() }
+              { label: strings.t("banner.cancel"), onClicked: root.cancelDelete() },
+              { label: strings.t("action.delete"), primary: true, onClicked: root.confirmDelete() }
             ]
           }
 
@@ -1236,7 +1322,7 @@ Panel {
               id: sectionLabel
               anchors.left: parent.left
               anchors.verticalCenter: parent.verticalCenter
-              textFormat: Text.PlainText; text: "CAMERAS"
+              textFormat: Text.PlainText; text: strings.t("panel.cameras")
               color: root.dim; font.family: root.fontFamily
               font.pixelSize: Style.font.caption; font.bold: true; font.letterSpacing: 1.2
             }
@@ -1244,7 +1330,7 @@ Panel {
               id: addBtn
               anchors.right: parent.right
               anchors.verticalCenter: parent.verticalCenter
-              iconText: "󰐕"; text: "Add"
+              iconText: "󰐕"; text: strings.t("panel.add")
               foreground: root.accent
               onClicked: root.startAddCamera()
             }
@@ -1285,8 +1371,8 @@ Panel {
             visible: cameras.length === 0 && !root.editing && !root.showDiscoveryPicker
             width: parent.width
             text: root.go2rtcRunning
-              ? "No cameras. Click Add, or Discover from Xiaomi Cloud below."
-              : "go2rtc is not running. Start it below."
+              ? strings.t("panel.empty")
+              : strings.t("panel.go2rtcMissing")
             color: root.dim; font.family: root.fontFamily
             font.pixelSize: Style.font.bodySmall; wrapMode: Text.WordWrap
             horizontalAlignment: Text.AlignHCenter
@@ -1306,7 +1392,7 @@ Panel {
               spacing: Style.space(6)
               Text {
                 textFormat: Text.PlainText
-                text: "Xiaomi cameras (" + discoveredDevices.length + ")"
+                text: strings.tn("discovery.count", discoveredDevices.length).arg(Commons.I18n.formatNumber(discoveredDevices.length))
                 color: root.accent; font.family: root.fontFamily
                 font.pixelSize: Style.font.body; font.bold: true
               }
@@ -1358,7 +1444,7 @@ Panel {
                     Button {
                       id: addOneBtn
                       anchors.verticalCenter: parent.verticalCenter
-                      text: added ? "Added" : "Add"
+                      text: added ? strings.t("discovery.added") : strings.t("panel.add")
                       enabled: !added
                       foreground: added ? root.dim : root.accent
                       onClicked: root.pickDiscoveredDevice(modelData)
@@ -1371,13 +1457,13 @@ Panel {
                 spacing: Style.space(8)
                 Button {
                   width: (parent.width - Style.space(8)) / 2
-                  text: "Add all new"; iconText: "󰐕"; bordered: true; foreground: root.accent
+                  text: strings.t("discovery.addAll"); iconText: "󰐕"; bordered: true; foreground: root.accent
                   enabled: discoveredDevices.some(function(d) { return !root.cameraAlreadyHasDid(root.extractDid(d.url)) })
                   onClicked: root.addAllNewDiscovered()
                 }
                 Button {
                   width: (parent.width - Style.space(8)) / 2
-                  text: "Done"; foreground: root.dim
+                  text: strings.t("action.done"); foreground: root.dim
                   onClicked: { root.showDiscoveryPicker = false; discoveredDevices = [] }
                 }
               }
@@ -1395,7 +1481,7 @@ Panel {
             Button {
               width: parent.width
               iconText: "󰍉"
-              text: discovering ? "Discovering…" : "Discover from Xiaomi Cloud"
+              text: discovering ? strings.t("banner.discover") : strings.t("banner.discoverBtn")
               enabled: go2rtcRunning && !discovering
               bordered: true; foreground: root.foreground
               onClicked: root.discoverCameras()
@@ -1405,20 +1491,20 @@ Panel {
               spacing: Style.space(8)
               Button {
                 width: (parent.width - Style.space(16)) / 3
-                iconText: "󰑓"; text: "Refresh"; foreground: root.foreground
+                iconText: "󰑓"; text: strings.t("panel.refresh"); foreground: root.foreground
                 enabled: !discovering
                 onClicked: root.refreshSnapshots()
               }
               Button {
                 width: (parent.width - Style.space(16)) / 3
-                iconText: "󰈹"; text: "go2rtc UI"
+                iconText: "󰈹"; text: strings.t("panel.go2rtcUI")
                 enabled: go2rtcRunning; foreground: root.foreground
                 onClicked: root.openGo2rtcWebUi()
               }
               Button {
                 width: (parent.width - Style.space(16)) / 3
                 iconText: go2rtcRunning ? "󰓇" : "󰐊"
-                text: go2rtcRunning ? "go2rtc On" : "Start go2rtc"
+                text: go2rtcRunning ? strings.t("panel.go2rtcRunning") : strings.t("panel.go2rtcStart")
                 enabled: !go2rtcRunning; foreground: root.foreground
                 onClicked: root.startGo2rtc()
               }
@@ -1686,28 +1772,28 @@ Panel {
         anchors.verticalCenter: parent.verticalCenter
         spacing: Style.space(4)
         IconAction {
-          glyph: "󰐊"; tooltip: "Play"
+          glyph: "󰐊"; tooltip: strings.t("tooltip.play")
           accentColor: root.ok
           interactive: row.hasUrl
           onTriggered: row.play()
         }
         IconAction {
-          glyph: "󰏫"; tooltip: "Edit"
+          glyph: "󰏫"; tooltip: strings.t("tooltip.edit")
           shown: hoverArea.containsMouse
           onTriggered: row.edit()
         }
         IconAction {
-          glyph: "󰕡"; tooltip: "Move up"
+          glyph: "󰕡"; tooltip: strings.t("tooltip.moveUp")
           shown: hoverArea.containsMouse && !row.isFirst
           onTriggered: row.moveUp()
         }
         IconAction {
-          glyph: "󰕢"; tooltip: "Move down"
+          glyph: "󰕢"; tooltip: strings.t("tooltip.moveDown")
           shown: hoverArea.containsMouse && !row.isLast
           onTriggered: row.moveDown()
         }
         IconAction {
-          glyph: "󰧧"; tooltip: "Delete"
+          glyph: "󰧧"; tooltip: strings.t("tooltip.delete")
           iconColor: root.urgent; accentColor: root.urgent
           shown: hoverArea.containsMouse
           onTriggered: row.deleteCamera()
