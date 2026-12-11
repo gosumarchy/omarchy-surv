@@ -48,28 +48,38 @@ Panel {
 
   // === ALERTS ===
   // Master switch is opt-in; sounds come from the freedesktop theme by
-  // default and are overridable per kind via settings. Events reach the
+  // default and are editable in the panel's settings view. Events reach the
   // plugin from three sources: the built-in snapshot motion-differ (works on
   // any streamed camera, incl. Xiaomi), the Frigate events API (real person/
-  // motion/sound labels), and shell IPC (omarchy-shell gosumarchy.surv …)
-  // for any external automation.
+  // motion/sound labels), and the event socket under $XDG_RUNTIME_DIR.
   property bool alertsEnabled: setting("alertsEnabled", false) === true
-  readonly property int alertPollSec: Math.max(5, setting("alertPollSec", 10))
-  readonly property int alertThreshold: clampInt(setting("alertThreshold", 6), 1, 40)
-  readonly property int alertCooldownSec: Math.max(5, setting("alertCooldownSec", 120))
-  readonly property string frigateUrl: String(setting("frigateUrl", "")).replace(/\/+$/, "")
-  readonly property string soundMotion: String(setting("soundMotion",
+  property int alertPollSec: Math.max(5, setting("alertPollSec", 10))
+  property int alertThreshold: clampInt(setting("alertThreshold", 6), 1, 40)
+  property int alertCooldownSec: Math.max(5, setting("alertCooldownSec", 120))
+  property string frigateUrl: String(setting("frigateUrl", "")).replace(/\/+$/, "")
+  property string soundMotion: String(setting("soundMotion",
     "/usr/share/sounds/freedesktop/stereo/bell.oga"))
-  readonly property string soundPerson: String(setting("soundPerson",
+  property string soundPerson: String(setting("soundPerson",
     "/usr/share/sounds/freedesktop/stereo/dialog-warning.oga"))
   property bool alertsNotify: setting("alertsNotify", true) === true
 
+  property bool settingsOpen: false
   property var alertBaseline: ({})      // camera -> sampled pixel array
   property var alertFiredAt: ({})       // camera|kind -> timestamp ms
   property int alertCursor: 0
   property bool alertBusy: false
   property string alertPendingCam: ""
   property int frigateMaxId: 0          // newest Frigate event id already handled
+
+  // Debounced write-back for in-panel setting edits.
+  Timer {
+    id: persistDebounce
+    interval: 600
+    onTriggered: root.persist()
+  }
+  function settingEdited() {
+    persistDebounce.restart()
+  }
 
   // Runtime temp directory (private, mode 0700). Uses XDG_RUNTIME_DIR when set.
   readonly property string runtimeDir: (Quickshell.env("XDG_RUNTIME_DIR") || (Quickshell.env("HOME") + "/.cache")) + "/omarchy-cameras"
@@ -115,6 +125,12 @@ Panel {
   onOpenedChanged: if (opened) {
     refreshAll()
     Qt.callLater(function() { keyCatcher.forceActiveFocus() })
+  } else {
+    // Closing dismisses transient views; nothing half-edited survives.
+    settingsOpen = false
+    editing = null
+    confirmingDelete = -1
+    showDiscoveryPicker = false
   }
 
   // Kick off status checks once at plugin load.
@@ -1292,7 +1308,11 @@ Panel {
         if (key === "a") root.startAddCamera()
         else if (key === "r") root.refreshSnapshots()
         else if (key === "d") root.discoverCameras()
-        else if (key === "Escape") { root.editing = null; root.confirmingDelete = -1 }
+        else if (key === "s") root.settingsOpen = !root.settingsOpen
+        else if (key === "Escape") {
+          if (root.settingsOpen) root.settingsOpen = false
+          root.editing = null; root.confirmingDelete = -1
+        }
       }
       onMoveRequested: function(dx, dy) {
         if (dy === 0) return
@@ -1333,7 +1353,7 @@ Panel {
             Column {
               anchors.verticalCenter: parent.verticalCenter
               spacing: Style.space(2)
-              width: parent.width - Style.space(44) - Style.space(10) - Style.space(32) - Style.space(10)
+              width: parent.width - Style.space(44) - Style.space(10) - (Style.space(32) + Style.space(10)) * 2
               Text {
                 textFormat: Text.PlainText; text: strings.t("panel.title")
                 color: root.foreground; font.family: root.fontFamily
@@ -1346,6 +1366,17 @@ Panel {
                       (root.go2rtcRunning ? strings.t("panel.go2rtcOn") : strings.t("panel.go2rtcOff"))
                 color: root.dim; font.family: root.fontFamily
                 font.pixelSize: Style.font.caption
+              }
+            }
+            IconAction {
+              anchors.verticalCenter: parent.verticalCenter
+              glyph: "󰒓"
+              tooltip: strings.t("panel.settings")
+              iconColor: root.settingsOpen ? root.accent : root.dim
+              accentColor: root.accent
+              onTriggered: {
+                root.settingsOpen = !root.settingsOpen
+                if (root.settingsOpen) root.editing = null
               }
             }
             IconAction {
@@ -1368,7 +1399,7 @@ Panel {
 
           // QR sign-in card
           Rectangle {
-            visible: !root.micamAuthenticated && root.micamInstalled && root.micamJavaReady && !root.editing
+            visible: !root.micamAuthenticated && root.micamInstalled && root.micamJavaReady && !root.editing && !root.settingsOpen
             width: parent.width
             height: qrCardCol.implicitHeight + Style.space(24)
             radius: Style.cornerRadius
@@ -1675,13 +1706,13 @@ Panel {
             ]
           }
 
-          PanelSeparator { width: parent.width; foreground: root.foreground; visible: !root.editing && !root.showDiscoveryPicker }
+          PanelSeparator { width: parent.width; foreground: root.foreground; visible: !root.editing && !root.showDiscoveryPicker && !root.settingsOpen }
 
           // Cameras section header + Add button
           Item {
             width: parent.width
             height: Math.max(sectionLabel.implicitHeight, addBtn.implicitHeight)
-            visible: !root.editing && !root.showDiscoveryPicker
+            visible: !root.editing && !root.showDiscoveryPicker && !root.settingsOpen
             Text {
               id: sectionLabel
               anchors.left: parent.left
@@ -1704,7 +1735,7 @@ Panel {
           Column {
             width: parent.width
             spacing: Style.space(8)
-            visible: cameras.length > 0 && !root.editing && root.confirmingDelete < 0 && !root.showDiscoveryPicker
+            visible: cameras.length > 0 && !root.editing && root.confirmingDelete < 0 && !root.showDiscoveryPicker && !root.settingsOpen
             Repeater {
               model: cameras
               delegate: CameraRow {
@@ -1734,7 +1765,7 @@ Panel {
 
           // Empty state
           Text {
-            visible: cameras.length === 0 && !root.editing && !root.showDiscoveryPicker
+            visible: cameras.length === 0 && !root.editing && !root.showDiscoveryPicker && !root.settingsOpen
             width: parent.width
             text: root.go2rtcRunning
               ? strings.t("panel.empty")
@@ -1836,13 +1867,152 @@ Panel {
             }
           }
 
-          PanelSeparator { width: parent.width; foreground: root.foreground; visible: !root.editing }
+          // Settings view (Alerts & Sounds). All edits persist debounced to
+          // the bar layout entry; numeric inputs clamp on entry.
+          Rectangle {
+            visible: root.settingsOpen
+            width: parent.width
+            height: settingsCol.implicitHeight + Style.space(20)
+            radius: Style.cornerRadius
+            color: Qt.rgba(root.foreground.r, root.foreground.g, root.foreground.b, 0.04)
+            border.color: Qt.rgba(root.accent.r, root.accent.g, root.accent.b, 0.45)
+            border.width: 1
+
+            Column {
+              id: settingsCol
+              anchors.fill: parent; anchors.margins: Style.space(10)
+              spacing: Style.space(8)
+
+              Item {
+                width: parent.width
+                height: Math.max(settingsTitle.implicitHeight, settingsClose.height)
+                Text {
+                  id: settingsTitle
+                  anchors.left: parent.left
+                  anchors.verticalCenter: parent.verticalCenter
+                  textFormat: Text.PlainText; text: strings.t("settings.title")
+                  color: root.foreground; font.family: root.fontFamily
+                  font.pixelSize: Style.font.body; font.bold: true
+                }
+                IconAction {
+                  id: settingsClose
+                  anchors.right: parent.right
+                  anchors.verticalCenter: parent.verticalCenter
+                  glyph: "󰅖"; tooltip: strings.t("panel.quit")
+                  iconColor: root.dim
+                  onTriggered: { root.settingsOpen = false; root.persist() }
+                }
+              }
+
+              Button {
+                width: parent.width
+                iconText: root.alertsEnabled ? "󰂚" : "󰂛"
+                text: root.alertsEnabled ? strings.t("panel.alertsOn") : strings.t("panel.alertsOff")
+                foreground: root.alertsEnabled ? root.accent : root.dim
+                bordered: root.alertsEnabled
+                onClicked: { root.alertsEnabled = !root.alertsEnabled; root.persist() }
+              }
+
+              Row {
+                width: parent.width
+                spacing: Style.space(6)
+                FormField {
+                  fixedWidth: parent.width - Style.space(38)
+                  label: strings.t("settings.soundMotion")
+                  placeholder: "/usr/share/sounds/freedesktop/stereo/bell.oga"
+                  text: root.soundMotion
+                  onEdited: function(t) { root.soundMotion = t.trim(); root.settingEdited() }
+                }
+                IconAction {
+                  anchors.bottom: parent.bottom
+                  glyph: "󰕾"; tooltip: strings.t("settings.preview")
+                  iconColor: root.dim; accentColor: root.accent
+                  shown: root.soundMotion.length > 0
+                  onTriggered: if (root.soundMotion.length > 0)
+                    Quickshell.execDetached(["pw-play", root.soundMotion])
+                }
+              }
+
+              Row {
+                width: parent.width
+                spacing: Style.space(6)
+                FormField {
+                  fixedWidth: parent.width - Style.space(38)
+                  label: strings.t("settings.soundPerson")
+                  placeholder: "/usr/share/sounds/freedesktop/stereo/dialog-warning.oga"
+                  text: root.soundPerson
+                  onEdited: function(t) { root.soundPerson = t.trim(); root.settingEdited() }
+                }
+                IconAction {
+                  anchors.bottom: parent.bottom
+                  glyph: "󰕾"; tooltip: strings.t("settings.preview")
+                  iconColor: root.dim; accentColor: root.accent
+                  shown: root.soundPerson.length > 0
+                  onTriggered: if (root.soundPerson.length > 0)
+                    Quickshell.execDetached(["pw-play", root.soundPerson])
+                }
+              }
+
+              Row {
+                width: parent.width
+                spacing: Style.space(8)
+                FormField {
+                  fixedWidth: (parent.width - Style.space(16)) / 3
+                  label: strings.t("settings.poll")
+                  text: String(root.alertPollSec)
+                  onEdited: function(t) {
+                    var n = parseInt(t, 10)
+                    if (!isNaN(n)) { root.alertPollSec = Math.max(5, Math.min(600, n)); root.settingEdited() }
+                  }
+                }
+                FormField {
+                  fixedWidth: (parent.width - Style.space(16)) / 3
+                  label: strings.t("settings.sensitivity")
+                  text: String(root.alertThreshold)
+                  onEdited: function(t) {
+                    var n = parseInt(t, 10)
+                    if (!isNaN(n)) { root.alertThreshold = Math.max(1, Math.min(40, n)); root.settingEdited() }
+                  }
+                }
+                FormField {
+                  fixedWidth: (parent.width - Style.space(16)) / 3
+                  label: strings.t("settings.cooldown")
+                  text: String(root.alertCooldownSec)
+                  onEdited: function(t) {
+                    var n = parseInt(t, 10)
+                    if (!isNaN(n)) { root.alertCooldownSec = Math.max(5, Math.min(3600, n)); root.settingEdited() }
+                  }
+                }
+              }
+
+              FormField {
+                label: strings.t("settings.frigate")
+                placeholder: "http://192.168.1.20:5000"
+                text: root.frigateUrl
+                onEdited: function(t) {
+                  root.frigateUrl = String(t).trim().replace(/\/+$/, "")
+                  root.frigateMaxId = 0
+                  root.settingEdited()
+                }
+              }
+
+              Button {
+                width: parent.width
+                iconText: root.alertsNotify ? "󰂜" : "󰂠"
+                text: root.alertsNotify ? strings.t("settings.notifyOn") : strings.t("settings.notifyOff")
+                foreground: root.alertsNotify ? root.foreground : root.dim
+                onClicked: { root.alertsNotify = !root.alertsNotify; root.persist() }
+              }
+            }
+          }
+
+          PanelSeparator { width: parent.width; foreground: root.foreground; visible: !root.editing && !root.settingsOpen }
 
           // Actions
           Column {
             width: parent.width
             spacing: Style.space(8)
-            visible: !root.editing && !root.showDiscoveryPicker
+            visible: !root.editing && !root.showDiscoveryPicker && !root.settingsOpen
 
             Button {
               width: parent.width
@@ -1879,7 +2049,7 @@ Panel {
               width: parent.width
               spacing: Style.space(8)
               Button {
-                width: (parent.width - Style.space(8)) / 2
+                width: parent.width
                 iconText: root.alertsEnabled ? "󰂚" : "󰂛"
                 text: root.alertsEnabled ? strings.t("panel.alertsOn") : strings.t("panel.alertsOff")
                 foreground: root.alertsEnabled ? root.accent : root.dim
@@ -1888,14 +2058,6 @@ Panel {
                   root.alertsEnabled = !root.alertsEnabled
                   root.persist()
                 }
-              }
-              Button {
-                width: (parent.width - Style.space(8)) / 2
-                iconText: "󰕾"
-                text: strings.t("panel.testAlert")
-                enabled: root.alertsEnabled
-                foreground: root.foreground
-                onClicked: root.triggerEvent("Test", "person")
               }
             }
           }
