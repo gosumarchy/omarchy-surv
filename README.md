@@ -29,9 +29,15 @@ missing and never dies silently:
 
 | Tool         | Needed for                                   | Install                         |
 | ------------ | -------------------------------------------- | ------------------------------- |
-| `go2rtc`     | Stream hub (RTSP + snapshot API), **required** | `omarchy install` / their GitHub |
+| `go2rtc`     | Stream hub (RTSP + snapshot API), **required** | `yay -S go2rtc` (AUR)           |
 | `mpv`        | Fullscreen live view                         | `sudo pacman -S mpv`            |
-| `micam`      | Xiaomi cloud relay (optional)                | bundled helper path             |
+| `micam`      | Xiaomi cloud relay (optional)                | built from source, see below    |
+
+`micam` is optional, only for Xiaomi models that lack LAN RTSP. Build it from
+its pinned source checkout (`git clone https://github.com/eugeneRover/micam`,
+then `mise exec -- mvn package`); the panel shows the exact commands when a
+cloud camera needs it. The plugin itself never downloads and executes code,
+never runs `sudo`, and never touches a package manager.
 
 - **Runtime:** Omarchy 4+ (Quickshell shell + plugin system).
 - go2rtc API is used only on `127.0.0.1`; credentials are passed via stdin
