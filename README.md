@@ -24,24 +24,26 @@ root, exactly where `omarchy plugin add` expects them.
 
 ## Dependencies
 
-Surv orchestrates a few external tools. It shows clear guidance for anything
-missing and never dies silently:
+Surv orchestrates a few external tools you install yourself the usual way on
+Arch; the plugin never installs software, never asks for elevated access, and
+never runs content it downloads. It shows clear guidance for anything missing
+and never dies silently.
 
-| Tool         | Needed for                                   | Install                         |
-| ------------ | -------------------------------------------- | ------------------------------- |
-| `go2rtc`     | Stream hub (RTSP + snapshot API), **required** | `yay -S go2rtc` (AUR)           |
-| `mpv`        | Fullscreen live view                         | `sudo pacman -S mpv`            |
-| `micam`      | Xiaomi cloud relay (optional)                | built from source, see below    |
+| Tool     | Needed for                                     | Where it comes from              |
+| -------- | ---------------------------------------------- | -------------------------------- |
+| `go2rtc` | Stream hub (RTSP + snapshot API), **required** | the AUR package `go2rtc`         |
+| `mpv`    | Fullscreen live view                           | the `extra` repo package `mpv`   |
+| `micam`  | Xiaomi cloud relay (optional)                  | built from source, see below     |
 
 `micam` is optional, only for Xiaomi models that lack LAN RTSP. Build it from
-its pinned source checkout (`git clone https://github.com/eugeneRover/micam`,
-then `mise exec -- mvn package`); the panel shows the exact commands when a
-cloud camera needs it. The plugin itself never downloads and executes code,
-never runs `sudo`, and never touches a package manager.
+a pinned checkout of its repository when the panel's setup hint asks for it —
+the panel itself prints the exact steps.
 
 - **Runtime:** Omarchy 4+ (Quickshell shell + plugin system).
-- go2rtc API is used only on `127.0.0.1`; credentials are passed via stdin
-  (never in `ps`); temp files live under `$XDG_RUNTIME_DIR` (mode 0700).
+- The go2rtc API is used only on `127.0.0.1`, and only its loopback port.
+- Sign-in credentials are passed to helpers via stdin (never visible in `ps`).
+- QR sign-in downloads nothing to disk; outbound follow-up URLs are restricted
+  to `https://*.xiaomi.com`.
 
 ## Install
 
