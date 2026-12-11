@@ -1,0 +1,1707 @@
+// Camera Widget for Omarchy
+// - QR sign-in with Xiaomi cloud (no browser)
+// - micam cloud relay (works across WiFi extenders / NAT)
+// - go2rtc as stream hub (RTSP + snapshot API)
+// - Full camera management: add / edit / delete / reorder
+//
+// Security notes:
+//  * Credentials are written via stdin (never appear in `ps`)
+//  * Temp files live under $XDG_RUNTIME_DIR (mode 0700) when available
+//  * Only 127.0.0.1 go2rtc endpoints and account.xiaomi.com are contacted
+
+import QtQuick
+import QtQuick.Controls
+import Quickshell
+import Quickshell.Io
+import qs.Commons
+import qs.Commons as Commons
+import qs.Ui
+
+Panel {
+  id: root
+  moduleName: "gosumarchy.surv"
+
+  // === THEME ===
+  readonly property color foreground: bar ? bar.foreground : Commons.Color.foreground
+  readonly property color accent: Commons.Color.accent
+  readonly property color urgent: Commons.Color.urgent
+  readonly property color warn: "#e8a33d"
+  readonly property color ok: "#5cb85c"
+  readonly property color dim: Qt.darker(foreground, 1.55)
+  readonly property string fontFamily: bar ? bar.fontFamily : Style.font.family
+
+  // === CONFIG ===
+  readonly property int refreshIntervalSec: Math.max(10, setting("refreshIntervalSec", 30))
+  readonly property string go2rtcApiUrl: "http://127.0.0.1:1984/api"
+  readonly property string go2rtcRtspBase: "rtsp://127.0.0.1:8554/"
+  readonly property string go2rtcWebUrl: "http://127.0.0.1:1984"
+  readonly property string go2rtcServiceName: "go2rtc"
+  readonly property var regions: ["de", "cn", "us", "sg", "ru", "tw", "i2"]
+
+  // Runtime temp directory (private, mode 0700). Uses XDG_RUNTIME_DIR when set.
+  readonly property string runtimeDir: (Quickshell.env("XDG_RUNTIME_DIR") || (Quickshell.env("HOME") + "/.cache")) + "/omarchy-cameras"
+
+  // === STATE ===
+  property var cameras: setting("cameras", [])
+
+  property bool go2rtcRunning: false
+  property bool go2rtcChecking: false
+  property string go2rtcError: ""
+
+  property bool discovering: false
+  property string discoverStatus: ""
+  property string discoverUserId: ""
+  property int discoverRegionIndex: 0
+  property var discoveredDevices: []
+  property bool showDiscoveryPicker: false
+
+  property var cameraStates: ({})
+  property var cameraStateDetail: ({})
+
+  property var editing: null            // { mode, index, name, url, did, model, thumbnailUrl, useCloud }
+  property int confirmingDelete: -1     // camera index or -1
+
+  property bool micamInstalled: false
+  property bool micamAuthenticated: false
+  property bool micamJavaReady: false
+  property string micamUserId: ""
+  property string micamRegion: setting("region", "de")
+  property string micamError: ""
+  property var micamServiceStates: ({})  // did -> { active, port }
+  property bool servicesChecked: false
+
+  property bool qrWaiting: false
+  property string qrStatus: ""
+  property string qrPollUrl: ""
+  property string qrImageUrl: ""
+  property int qrPollAttempt: 0
+
+  implicitWidth: button.implicitWidth
+  implicitHeight: button.implicitHeight
+
+  onOpenedChanged: if (opened) {
+    refreshAll()
+    Qt.callLater(function() { keyCatcher.forceActiveFocus() })
+  }
+
+  // Kick off status checks once at plugin load.
+  Component.onCompleted: {
+    mkdirCacheProc.currentDir = root.runtimeDir
+    mkdirCacheProc.running = true
+    Qt.callLater(function() { root.checkMicamStatus(); root.checkGo2rtcStatus() })
+  }
+
+  // === PERSISTENCE ===
+  function persist() {
+    if (root.bar && root.bar.shell && typeof root.bar.shell.updateEntryInline === "function") {
+      var entry = { id: root.moduleName, cameras: cameras, region: micamRegion, refreshIntervalSec: refreshIntervalSec }
+      root.bar.shell.updateEntryInline(root.moduleName, entry)
+    }
+  }
+
+  function refreshAll() { checkMicamStatus(); checkGo2rtcStatus() }
+
+  // === CAMERA STATE MAP ===
+  function setState(streamId, state, detail) {
+    var s = Object.assign({}, cameraStates)
+    var d = Object.assign({}, cameraStateDetail)
+    s[streamId] = state; d[streamId] = detail || ""
+    cameraStates = s; cameraStateDetail = d
+  }
+  function stateOf(id) { return cameraStates[id] || "unknown" }
+  function detailOf(id) { return cameraStateDetail[id] || "" }
+
+  // The stream key used inside go2rtc (equals the camera name after
+  // encodeURIComponent). Kept in one place so callers never hand-encode.
+  function streamIdOf(index) {
+    var cam = cameras[index]
+    if (!cam) return ""
+    var idx = cam.url.lastIndexOf("/")
+    return idx === -1 ? cam.name : decodeURIComponent(cam.url.slice(idx + 1))
+  }
+
+  // === CAMERA ACTIONS ===
+  function openCamera(index) {
+    var cam = cameras[index]
+    if (!cam) return
+    if (!cam.url) { setState(cam.name, "error", "No URL configured"); return }
+    if (!cam.did) {
+      // Direct RTSP — skip probing, launch straight away
+      launchMpv(cam.url); close(); return
+    }
+    if (!go2rtcRunning) { setState(cam.name, "error", "go2rtc not running"); return }
+    var streamId = streamIdOf(index)
+    setState(streamId, "probing", "Connecting…")
+    probeProc.currentStreamId = streamId
+    probeProc.currentDid = cam.did || ""
+    probeProc.currentName = cam.name
+    probeProc.running = true
+  }
+
+  function launchMpv(url) {
+    Quickshell.execDetached(["mpv", "--profile=low-latency", "--hwdec=auto",
+                              "--rtsp-transport=tcp", "--force-window=yes", "--idle=no", url])
+  }
+
+  function openSettings() {
+    // Persist to shell.json; the file to edit lives in ~/.config/omarchy/shell.json.
+    Quickshell.execDetached(["omarchy-launch-tui", "--app-id=TUI.float", "nvim",
+                              Quickshell.env("HOME") + "/.config/omarchy/shell.json"])
+  }
+
+  function refreshSnapshots() {
+    go2rtcError = ""
+    cameras = cameras.slice()
+    refreshAll()
+  }
+
+  // === go2rtc ===
+  function checkGo2rtcStatus() {
+    if (go2rtcChecking) return
+    go2rtcChecking = true
+    go2rtcError = ""
+    go2rtcStatusProc.running = true
+  }
+  function fetchGo2rtcStreams() { if (go2rtcRunning) go2rtcStreamsProc.running = true }
+  function startGo2rtc() { go2rtcStartProc.running = true }
+  function openGo2rtcWebUi() { Quickshell.execDetached(["xdg-open", go2rtcWebUrl + "/add.html"]) }
+
+  // === MICAM HELPERS ===
+  function checkMicamStatus() { micamStatusProc.running = true }
+  function portForDid(did) {
+    if (/^\d+$/.test(did)) return 18600 + parseInt(did.slice(-2))
+    return 18600 + (did.length % 100)
+  }
+  function serviceActiveFor(did) {
+    var st = micamServiceStates[did]
+    return !!(st && st.active)
+  }
+  function startMicamService(did, streamName) {
+    if (!did) return
+    if (streamName) setState(streamName, "probing", "Starting cloud relay…")
+    micamStartProc.currentDid = did
+    micamStartProc.currentStreamName = streamName
+    micamStartProc.running = true
+  }
+  function onMicamServiceStarted(did, streamName) {
+    var states = Object.assign({}, micamServiceStates)
+    states[did] = { active: true, port: portForDid(did) }
+    micamServiceStates = states
+    if (streamName) setState(streamName, "probing", "Relay warming up…")
+    checkMicamLiveProc.currentDid = did
+    checkMicamLiveProc.currentStreamName = streamName
+    checkMicamLiveProc.currentAttempt = 0
+    waitLiveTimer.restart()
+  }
+  function startAllMicamServices() {
+    for (var i = 0; i < cameras.length; i++) {
+      var cam = cameras[i]
+      if (cam.did && !serviceActiveFor(cam.did)) startMicamService(cam.did, cam.name)
+    }
+  }
+
+  // === CAMERA MANAGEMENT ===
+  function startAddCamera() {
+    confirmingDelete = -1
+    editing = { mode: "add", name: "", url: "", did: "", model: "", thumbnailUrl: "", useCloud: true }
+  }
+  function startEditCamera(index) {
+    var cam = cameras[index]
+    if (!cam) return
+    confirmingDelete = -1
+    editing = {
+      mode: "edit", index: index,
+      name: cam.name || "", url: cam.url || "",
+      did: cam.did || "", model: cam.model || "",
+      thumbnailUrl: cam.thumbnailUrl || "",
+      useCloud: !!cam.did
+    }
+  }
+  function cancelEdit() { editing = null }
+
+  function commitEdit() {
+    if (!editing) return
+    var name = String(editing.name).trim()
+    var url = String(editing.url).trim()
+    var did = String(editing.did || "").trim()
+    var model = String(editing.model || "").trim()
+    var thumb = String(editing.thumbnailUrl || "").trim()
+    if (!name || !url) return
+
+    var cam = { name: name, url: url, did: did, model: model, thumbnailUrl: thumb }
+    var list = cameras.slice()
+    if (editing.mode === "add") list.push(cam)
+    else list[editing.index] = cam
+    cameras = list
+    persist()
+    var wasAdd = editing.mode === "add"
+    editing = null
+
+    // Register stream in go2rtc for a newly-added cloud camera
+    if (wasAdd && did && go2rtcRunning) {
+      var u = go2rtcApiUrl + "/streams?name=" + encodeURIComponent(name) + "&src=" + encodeURIComponent("xiaomi://x?did=" + did + "&model=" + model)
+      Quickshell.execDetached(["curl", "-s", "-m", "5", "-X", "PUT", u])
+      if (micamAuthenticated) startMicamService(did, name)
+    }
+  }
+
+  function requestDelete(index) { confirmingDelete = index }
+  function cancelDelete() { confirmingDelete = -1 }
+  function confirmDelete() {
+    if (confirmingDelete < 0) return
+    var list = cameras.slice()
+    var removed = list.splice(confirmingDelete, 1)[0]
+    cameras = list
+    persist()
+    if (removed) deleteGo2rtcStream(removed.name)
+    confirmingDelete = -1
+  }
+
+  function moveCamera(index, delta) {
+    var target = index + delta
+    if (target < 0 || target >= cameras.length) return
+    var list = cameras.slice()
+    var tmp = list[index]; list[index] = list[target]; list[target] = tmp
+    cameras = list
+    persist()
+  }
+
+  function deleteGo2rtcStream(name) {
+    if (!name || !go2rtcRunning) return
+    delStreamProc.currentName = name
+    delStreamProc.running = true
+  }
+
+  // === QR LOGIN ===
+  function startQrLogin() {
+    qrWaiting = true
+    qrStatus = "Requesting QR code…"
+    qrPollAttempt = 0
+    qrPollUrl = ""; qrImageUrl = ""
+    micamError = ""
+    qrFetchProc.running = true
+  }
+  function cancelQrLogin() {
+    qrWaiting = false; qrStatus = ""
+    if (qrPollProc.running) qrPollProc.running = false
+    if (qrLocationProc.running) qrLocationProc.running = false
+    qrCleanupProc.running = true
+  }
+  function onQrUrlsReceived(data) {
+    if (!data.qr || !data.lp) {
+      qrWaiting = false; qrStatus = ""
+      micamError = "QR service refused."
+      return
+    }
+    qrImageUrl = data.qr
+    qrPollUrl = data.lp
+    qrStatus = "Loading QR image…"
+    qrImageDownload.running = true
+  }
+  function onQrImageLoaded(ok) {
+    if (!ok) { qrWaiting = false; qrStatus = ""; micamError = "Could not download QR image."; return }
+    qrStatus = "Scan with your phone…"
+    qrPollAttempt = 0
+    qrPollProc.running = true
+  }
+  function onQrPollResult(httpCode, body) {
+    if (!qrWaiting) return
+    if (httpCode === 200 && body.length > 0) {
+      try {
+        var data = JSON.parse(body)
+        if (data.ssecurity && data.userId && data.passToken && data.location) {
+          qrStatus = "Fetching session token…"
+          qrLocationProc.currentUserId = String(data.userId)
+          qrLocationProc.currentPassToken = data.passToken
+          qrLocationProc.currentSsecurity = data.ssecurity
+          qrLocationProc.currentLocation = data.location
+          qrLocationProc.running = true
+          return
+        }
+      } catch (e) {}
+    }
+    qrPollAttempt++
+    if (qrPollAttempt > 30) {
+      qrWaiting = false; qrStatus = ""
+      micamError = "QR expired. Try again."
+      qrCleanupProc.running = true
+      return
+    }
+    qrPollProc.running = true
+  }
+  function onQrCredentialsReady(userId, ssecurity, passToken, serviceToken) {
+    if (!serviceToken) {
+      qrWaiting = false; qrStatus = ""
+      micamError = "Login succeeded but serviceToken missing."
+      return
+    }
+    qrWaiting = false
+    qrStatus = "Saving credentials…"
+    micamUserId = String(userId)
+    var deviceId = qrDeviceId()
+    var json = JSON.stringify({
+      user: String(userId),
+      region: micamRegion,
+      deviceId: deviceId,
+      userId: String(userId),
+      ssecurity: ssecurity,
+      serviceToken: serviceToken,
+      passToken: passToken
+    })
+    writeCredsProc.payload = json
+    writeCredsProc.stdinEnabled = true
+    writeCredsProc.running = true
+  }
+
+  property string _deviceIdCache: ""
+  function qrDeviceId() {
+    if (_deviceIdCache) return _deviceIdCache
+    var chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+    var s = ""
+    for (var i = 0; i < 16; i++) s += chars[Math.floor(Math.random() * chars.length)]
+    _deviceIdCache = s
+    return s
+  }
+
+  function onCredentialsWritten(success) {
+    qrStatus = ""
+    if (success) {
+      micamAuthenticated = true
+      micamError = ""
+      refreshAll()
+      startAllMicamServices()
+    } else {
+      micamError = "Failed to write credentials file."
+    }
+    qrCleanupProc.running = true
+  }
+
+  // === DISCOVERY ===
+  function discoverCameras() {
+    if (discovering) return
+    discovering = true
+    discoverStatus = "Reading accounts…"
+    discoveredDevices = []
+    discoverRegionIndex = 0
+    discoverUserId = ""
+    listAccountsProc.running = true
+  }
+  function onAccountsListed(accounts) {
+    if (!Array.isArray(accounts) || accounts.length === 0) {
+      discovering = false
+      go2rtcError = "No Xiaomi accounts in go2rtc. Sign in via the Web UI once, or use QR above."
+      return
+    }
+    discoverUserId = String(accounts[0])
+    if (!micamUserId) micamUserId = discoverUserId
+    discoverRegionIndex = 0
+    tryNextRegion()
+  }
+  function tryNextRegion() {
+    if (discoverRegionIndex >= regions.length) { finishDiscovery(); return }
+    var region = regions[discoverRegionIndex]
+    discoverStatus = "Scanning " + region + "…"
+    listDevicesProc.currentUserId = discoverUserId
+    listDevicesProc.currentRegion = region
+    listDevicesProc.running = true
+  }
+  function onDevicesListed(devices) {
+    if (devices.length > 0) {
+      var merged = discoveredDevices.slice()
+      for (var i = 0; i < devices.length; i++) merged.push(devices[i])
+      discoveredDevices = merged
+      finishDiscovery()
+    } else {
+      discoverRegionIndex++
+      tryNextRegion()
+    }
+  }
+  function finishDiscovery() {
+    discovering = false
+    discoverStatus = ""
+    if (discoveredDevices.length === 0) {
+      go2rtcError = "No Xiaomi cameras found. Check your account has cameras."
+      return
+    }
+    showDiscoveryPicker = true
+  }
+  function extractDid(url) { var m = String(url).match(/[?&]did=(\d+)/); return m ? m[1] : "" }
+  function extractModel(url) { var m = String(url).match(/[?&]model=([^&]+)/); return m ? decodeURIComponent(m[1]) : "" }
+
+  function cameraAlreadyHasDid(did) {
+    if (!did) return false
+    for (var i = 0; i < cameras.length; i++) if (cameras[i].did === did) return true
+    return false
+  }
+
+  function pickDiscoveredDevice(device) {
+    var did = extractDid(device.url)
+    if (!did || cameraAlreadyHasDid(did)) { showDiscoveryPicker = false; return }
+    var name = device.name || ("Camera " + did)
+    var cam = {
+      name: name,
+      url: go2rtcRtspBase + encodeURIComponent(name),
+      did: did,
+      model: extractModel(device.url),
+      thumbnailUrl: go2rtcApiUrl + "/frame.jpeg?src=" + encodeURIComponent(name)
+    }
+    var list = cameras.slice(); list.push(cam)
+    cameras = list; persist()
+    addStreamProc.currentName = name
+    addStreamProc.currentSrc = device.url
+    addStreamProc.currentDid = did
+    addStreamProc.running = true
+    showDiscoveryPicker = false
+    discoveredDevices = []
+  }
+
+  function addAllNewDiscovered() {
+    var added = 0
+    for (var i = 0; i < discoveredDevices.length; i++) {
+      var dev = discoveredDevices[i]
+      var did = extractDid(dev.url)
+      if (!did || cameraAlreadyHasDid(did)) continue
+      var name = dev.name || ("Camera " + did)
+      cameras.push({
+        name: name,
+        url: go2rtcRtspBase + encodeURIComponent(name),
+        did: did,
+        model: extractModel(dev.url),
+        thumbnailUrl: go2rtcApiUrl + "/frame.jpeg?src=" + encodeURIComponent(name)
+      })
+      var u = go2rtcApiUrl + "/streams?name=" + encodeURIComponent(name) + "&src=" + encodeURIComponent(dev.url)
+      Quickshell.execDetached(["curl", "-s", "-m", "5", "-X", "PUT", u])
+      if (micamAuthenticated) startMicamService(did, name)
+      added++
+    }
+    if (added > 0) persist()
+    cameras = cameras.slice()
+    showDiscoveryPicker = false
+    discoveredDevices = []
+    fetchGo2rtcStreams()
+  }
+
+  function importGo2rtcStreams(streams) {
+    var existing = {}
+    for (var i = 0; i < cameras.length; i++) existing[cameras[i].name] = true
+    var newList = cameras.slice()
+    var changed = false
+
+    for (var j = 0; j < streams.length; j++) {
+      var s = streams[j]
+      var producers = s.producerUrl ? [{url: s.producerUrl}] : []
+      var did = "", model = ""
+      if (producers.length > 0) {
+        did = extractDid(producers[0].url)
+        model = extractModel(producers[0].url)
+      }
+      // Preserve existing DID when URL no longer reveals it
+      var existingCam = null
+      var existingIdx = -1
+      for (var k = 0; k < newList.length; k++) {
+        if (newList[k].name === s.id) { existingCam = newList[k]; existingIdx = k; break }
+      }
+      if (existingCam) {
+        var effDid = did || existingCam.did || ""
+        var effModel = model || existingCam.model || ""
+        if (effDid !== (existingCam.did || "") || effModel !== (existingCam.model || "")) {
+          newList[existingIdx] = Object.assign({}, existingCam, { did: effDid, model: effModel })
+          changed = true
+        }
+      } else {
+        newList.push({
+          name: s.id,
+          url: go2rtcRtspBase + encodeURIComponent(s.id),
+          did: did, model: model,
+          thumbnailUrl: go2rtcApiUrl + "/frame.jpeg?src=" + encodeURIComponent(s.id)
+        })
+        changed = true
+      }
+    }
+    cameras = newList
+    if (changed) persist()
+  }
+
+  // === TIMERS ===
+  Timer {
+    interval: root.refreshIntervalSec * 1000
+    repeat: true
+    running: true
+    triggeredOnStart: true
+    onTriggered: { root.checkGo2rtcStatus(); root.checkMicamStatus() }
+  }
+  Timer {
+    id: waitLiveTimer
+    interval: 3000
+    onTriggered: checkMicamLiveProc.running = true
+  }
+
+  // === PROCESSES ===
+  Process {
+    id: mkdirCacheProc
+    property string currentDir: ""
+    command: ["bash", "-c", "mkdir -p \"" + currentDir + "\" && chmod 700 \"" + currentDir + "\""]
+  }
+
+  Process {
+    id: go2rtcStatusProc
+    command: ["systemctl", "--user", "is-active", go2rtcServiceName]
+    stdout: StdioCollector { waitForEnd: true }
+    onExited: function(exitCode) {
+      go2rtcChecking = false
+      var was = go2rtcRunning
+      go2rtcRunning = (exitCode === 0)
+      if (go2rtcRunning) fetchGo2rtcStreams()
+      else if (was) go2rtcError = "go2rtc stopped running"
+    }
+  }
+
+  Process {
+    id: go2rtcStreamsProc
+    command: ["curl", "-s", "-m", "5", go2rtcApiUrl + "/streams"]
+    stdout: StdioCollector { waitForEnd: true }
+    onExited: function(exitCode) {
+      if (exitCode !== 0) { go2rtcError = "go2rtc API unavailable"; go2rtcRunning = false; return }
+      try {
+        var data = JSON.parse(String(stdout.text))
+        var list = []
+        for (var k in data) if (data.hasOwnProperty(k)) {
+          var prod = (data[k].producers || [])[0]
+          list.push({ id: k, producerUrl: prod ? prod.url : "" })
+        }
+        go2rtcError = ""
+        importGo2rtcStreams(list)
+      } catch (e) { go2rtcError = "Failed to parse go2rtc response" }
+    }
+  }
+
+  Process {
+    id: go2rtcStartProc
+    command: ["systemctl", "--user", "start", go2rtcServiceName]
+    onExited: function(exitCode) {
+      if (exitCode === 0) Qt.callLater(function() { Qt.callLater(function() { checkGo2rtcStatus() }) })
+      else go2rtcError = "Failed to start go2rtc. Check: systemctl --user status go2rtc"
+    }
+  }
+
+  Process {
+    id: listAccountsProc
+    command: ["curl", "-s", "-m", "10", go2rtcApiUrl + "/xiaomi"]
+    stdout: StdioCollector { waitForEnd: true }
+    onExited: function(exitCode) {
+      if (exitCode === 0) {
+        try { onAccountsListed(JSON.parse(String(stdout.text))) }
+        catch (e) { discovering = false; go2rtcError = "Failed to read accounts" }
+      } else { discovering = false; go2rtcError = "go2rtc API unavailable" }
+    }
+  }
+
+  Process {
+    id: listDevicesProc
+    property string currentUserId: ""
+    property string currentRegion: ""
+    command: ["curl", "-s", "-m", "15",
+              go2rtcApiUrl + "/xiaomi?id=" + encodeURIComponent(currentUserId) + "&region=" + currentRegion]
+    stdout: StdioCollector { waitForEnd: true }
+    onExited: function(exitCode) {
+      if (exitCode !== 0) { onDevicesListed([]); return }
+      try {
+        var t = String(stdout.text).trim()
+        if (!t || t === "no sources") { onDevicesListed([]); return }
+        var data = JSON.parse(t)
+        onDevicesListed(data.sources || [])
+      } catch (e) { onDevicesListed([]) }
+    }
+  }
+
+  Process {
+    id: addStreamProc
+    property string currentName: ""
+    property string currentSrc: ""
+    property string currentDid: ""
+    command: {
+      var u = go2rtcApiUrl + "/streams?name=" + encodeURIComponent(currentName) + "&src=" + encodeURIComponent(currentSrc)
+      return ["curl", "-s", "-m", "10", "-X", "PUT", u]
+    }
+    onExited: function() {
+      fetchGo2rtcStreams()
+      if (micamAuthenticated && currentDid) startMicamService(currentDid, currentName)
+    }
+  }
+
+  Process {
+    id: delStreamProc
+    property string currentName: ""
+    command: {
+      var u = go2rtcApiUrl + "/streams?src=" + encodeURIComponent(currentName)
+      return ["curl", "-s", "-m", "5", "-X", "DELETE", u]
+    }
+  }
+
+  Process {
+    id: probeProc
+    property string currentStreamId: ""
+    property string currentDid: ""
+    property string currentName: ""
+    command: ["curl", "-s", "-m", "15",
+              go2rtcApiUrl + "/streams?src=" + encodeURIComponent(currentStreamId) + "&video=all&audio=all"]
+    stdout: StdioCollector { waitForEnd: true }
+    onExited: function(exitCode) {
+      var streamId = currentStreamId
+      var text = String(stdout.text)
+      try {
+        var data = JSON.parse(text)
+        var producers = data.producers || []
+        var hasMedia = producers.some(function(p) { return p.medias && p.medias.length > 0 })
+        if (exitCode === 0 && hasMedia) {
+          setState(streamId, "online", "Connected")
+          launchMpv(go2rtcRtspBase + encodeURIComponent(streamId))
+          close()
+          return
+        }
+      } catch (e) {}
+
+      // Probe failed. If we have a DID and micam is authenticated, spin up the relay.
+      if (currentDid && micamAuthenticated) {
+        if (!serviceActiveFor(currentDid)) startMicamService(currentDid, streamId)
+        else {
+          setState(streamId, "probing", "Relay warming up…")
+          checkMicamLiveProc.currentDid = currentDid
+          checkMicamLiveProc.currentStreamName = streamId
+          checkMicamLiveProc.currentAttempt = 0
+          waitLiveTimer.restart()
+        }
+        return
+      }
+      setState(streamId, "error", classifyProbeFailure(exitCode, text))
+    }
+  }
+
+  function classifyProbeFailure(code, text) {
+    if (code === 28) return "Timeout — camera unreachable"
+    if (text.indexOf("i/o timeout") !== -1) return "Relay unavailable — click Sign in"
+    if (text.indexOf("no producer") !== -1) return "Stream has no producer"
+    return "Could not connect. Run Discover Cameras."
+  }
+
+  Process {
+    id: micamStatusProc
+    command: ["bash", "-c",
+              "jar=0; cre=0; java=0; user=''; " +
+              "[ -f \"$HOME/.local/bin/micam.jar\" ] && jar=1; " +
+              "[ -f \"$HOME/.micam/credentials.json\" ] && cre=1; " +
+              "[ -x \"$HOME/.local/share/mise/installs/java/latest/bin/java\" ] && java=1; " +
+              "if [ -f \"$HOME/.micam/credentials.json\" ] && command -v jq >/dev/null; then " +
+              "  user=$(jq -r '.userId // \"\"' \"$HOME/.micam/credentials.json\" 2>/dev/null); " +
+              "fi; " +
+              "echo \"jar=$jar auth=$cre java=$java user=$user\""]
+    stdout: StdioCollector { waitForEnd: true }
+    onExited: function() {
+      var out = String(stdout.text).trim()
+      var m
+      if ((m = out.match(/jar=(\d)/))) micamInstalled = m[1] === "1"
+      if ((m = out.match(/auth=(\d)/))) micamAuthenticated = m[1] === "1"
+      if ((m = out.match(/java=(\d)/))) micamJavaReady = m[1] === "1"
+      if ((m = out.match(/user=(\S+)/))) micamUserId = m[1]
+      if (micamAuthenticated && cameras.length > 0 && !servicesChecked) checkMicamServices()
+    }
+  }
+
+  function checkMicamServices() { micamServicesProc.running = true }
+  Process {
+    id: micamServicesProc
+    command: ["systemctl", "--user", "list-units", "--type=service", "--state=running",
+              "--no-legend", "--plain", "micam@*"]
+    stdout: StdioCollector { waitForEnd: true }
+    onExited: function(exitCode) {
+      if (exitCode !== 0) return
+      var text = String(stdout.text)
+      var states = {}
+      var lines = text.split("\n")
+      for (var i = 0; i < lines.length; i++) {
+        var m = lines[i].match(/micam@([0-9]+)\.service/)
+        if (m) states[m[1]] = { active: true, port: portForDid(m[1]) }
+      }
+      micamServiceStates = states
+      servicesChecked = true
+      // Start any missing DIDs referenced by cameras
+      if (micamAuthenticated) {
+        for (var c = 0; c < cameras.length; c++) {
+          var cam = cameras[c]
+          if (cam.did && !states[cam.did]) startMicamService(cam.did, cam.name)
+        }
+      }
+    }
+  }
+
+  Process {
+    id: micamStartProc
+    property string currentDid: ""
+    property string currentStreamName: ""
+    command: ["systemctl", "--user", "start", "micam@" + currentDid]
+    onExited: function(exitCode) {
+      if (exitCode === 0) onMicamServiceStarted(currentDid, currentStreamName)
+      else if (currentStreamName) setState(currentStreamName, "error",
+        "Relay failed to start — check: systemctl --user status micam@" + currentDid)
+    }
+  }
+
+  Process {
+    id: checkMicamLiveProc
+    property string currentDid: ""
+    property string currentStreamName: ""
+    property int currentAttempt: 0
+    command: ["curl", "-s", "-o", "/dev/null", "--max-time", "2",
+              "http://127.0.0.1:" + portForDid(currentDid) + "/cam.ts"]
+    onExited: function(code) {
+      // 0 (finished) or 28 (timeout while reading body) both mean HTTP server is live
+      if (code === 0 || code === 28) {
+        var httpUrl = "http://127.0.0.1:" + portForDid(currentDid) + "/cam.ts"
+        rewireStreamProc.currentStreamName = currentStreamName
+        rewireStreamProc.currentUrl = httpUrl
+        rewireStreamProc.currentDid = currentDid
+        rewireStreamProc.running = true
+        waitLiveTimer.stop()
+      } else if (currentAttempt > 20) {
+        if (currentStreamName) setState(currentStreamName, "error", "Relay did not come up in time")
+        waitLiveTimer.stop()
+      } else {
+        currentAttempt++
+        waitLiveTimer.restart()
+      }
+    }
+  }
+
+  Process {
+    id: rewireStreamProc
+    property string currentStreamName: ""
+    property string currentUrl: ""
+    property string currentDid: ""
+    command: {
+      var u = go2rtcApiUrl + "/streams?name=" + encodeURIComponent(currentStreamName) + "&src=" + encodeURIComponent(currentUrl)
+      return ["curl", "-s", "-m", "5", "-X", "PUT", u]
+    }
+    onExited: function(code) {
+      if (code !== 0 || !currentStreamName) return
+      fetchGo2rtcStreams()
+      probeProc.currentStreamId = currentStreamName
+      probeProc.currentDid = currentDid
+      probeProc.currentName = currentStreamName
+      probeProc.running = true
+    }
+  }
+
+  // --- QR ---
+  Process {
+    id: qrFetchProc
+    command: {
+      var dc = String(Date.now())
+      var u = "https://account.xiaomi.com/longPolling/loginUrl?_qrsize=480&qs=%3Fsid%3Dxiaomiio%26_json%3Dtrue&callback=https%3A%2F%2Fsts.api.io.mi.com%2Fsts&_hasLogo=false&sid=xiaomiio&serviceParam=&_locale=en_GB&_dc=" + dc
+      return ["curl", "-s", "-m", "10", u]
+    }
+    stdout: StdioCollector { waitForEnd: true }
+    onExited: function(exitCode) {
+      if (exitCode !== 0) { qrWaiting = false; qrStatus = ""; micamError = "Cannot reach Xiaomi cloud."; return }
+      try {
+        var t = String(stdout.text)
+        if (t.indexOf("&&&START&&&") === 0) t = t.substring(11)
+        var d = JSON.parse(t)
+        if (d.qr && d.lp) onQrUrlsReceived(d)
+        else { qrWaiting = false; qrStatus = ""; micamError = "QR service returned no URL." }
+      } catch (e) { qrWaiting = false; qrStatus = ""; micamError = "QR response invalid." }
+    }
+  }
+
+  Process {
+    id: qrImageDownload
+    command: ["curl", "-s", "-m", "10", "-o", root.runtimeDir + "/qr.png", qrImageUrl]
+    onExited: function(code) { onQrImageLoaded(code === 0) }
+  }
+
+  Process {
+    id: qrPollProc
+    command: ["curl", "-s", "-w", "\\nHTTP:%{http_code}", "-m", "15", qrPollUrl]
+    stdout: StdioCollector { waitForEnd: true }
+    onExited: function() {
+      var text = String(stdout.text)
+      var code = 0, body = text
+      var m = text.match(/HTTP:(\d+)\s*$/)
+      if (m) { code = parseInt(m[1]); body = text.substring(0, m.index) }
+      if (body.indexOf("&&&START&&&") === 0) body = body.substring(11)
+      onQrPollResult(code, body)
+    }
+  }
+
+  Process {
+    id: qrLocationProc
+    property string currentUserId: ""
+    property string currentPassToken: ""
+    property string currentSsecurity: ""
+    property string currentLocation: ""
+    command: ["curl", "-s", "-D", root.runtimeDir + "/qr.headers.txt",
+              "-m", "10", "-o", "/dev/null", currentLocation]
+    stdout: StdioCollector { waitForEnd: true }
+    onExited: function(code) {
+      readHeadersProc.currentUserId = currentUserId
+      readHeadersProc.currentSsecurity = currentSsecurity
+      readHeadersProc.currentPassToken = currentPassToken
+      readHeadersProc.running = true
+    }
+  }
+
+  Process {
+    id: readHeadersProc
+    property string currentUserId: ""
+    property string currentSsecurity: ""
+    property string currentPassToken: ""
+    command: ["cat", root.runtimeDir + "/qr.headers.txt"]
+    stdout: StdioCollector { waitForEnd: true }
+    onExited: function() {
+      var text = String(stdout.text)
+      var lines = text.split("\n")
+      var serviceToken = ""
+      for (var i = 0; i < lines.length; i++) {
+        var m = lines[i].match(/[Ss]ervice[Tt]oken=([^;\s]+)/)
+        if (m) { serviceToken = m[1]; break }
+      }
+      onQrCredentialsReady(currentUserId, currentSsecurity, currentPassToken, serviceToken)
+    }
+  }
+
+  // Write credentials from STDIN to keep them out of `ps`.
+  // The stdinEnabled + write() pattern mirrors the clipboard plugin.
+  Process {
+    id: writeCredsProc
+    property string payload: ""
+    onStarted: {
+      if (stdinEnabled) {
+        write(payload + "\n")
+        payload = ""
+        stdinEnabled = false
+      }
+    }
+    command: ["bash", "-c",
+              "install -d -m 700 \"$HOME/.micam\" && " +
+              "umask 077 && cat > \"$HOME/.micam/credentials.json\" && " +
+              "chmod 600 \"$HOME/.micam/credentials.json\" && echo OK"]
+    stdout: StdioCollector { waitForEnd: true }
+    onExited: function(code) {
+      onCredentialsWritten(code === 0 && String(stdout.text).indexOf("OK") !== -1)
+    }
+  }
+
+  Process {
+    id: qrCleanupProc
+    command: ["bash", "-c",
+              "rm -f \"" + root.runtimeDir + "/qr.png\" \"" + root.runtimeDir + "/qr.headers.txt\" 2>/dev/null; true"]
+  }
+
+  // === UI ===
+  BarIconButton {
+    id: button
+    anchors.fill: parent
+    bar: root.bar
+    text: "󰄀"
+    active: cameras.length === 0
+    activeColor: root.urgent
+    dimmed: cameras.length === 0
+    tooltipText: cameras.length === 0 ? "No cameras configured" : cameras.length + " camera(s)"
+    onPressed: function(code) {
+      if (code === Qt.MiddleButton) root.refreshSnapshots()
+      else root.toggle()
+    }
+  }
+
+  KeyboardPanel {
+    id: panel
+    anchorItem: button
+    owner: root
+    bar: root.bar
+    open: root.opened
+    focusTarget: keyCatcher
+    contentWidth: panel.fittedContentWidth(Style.space(440))
+    contentHeight: panel.fittedContentHeight(column.implicitHeight, Style.space(720))
+
+    PanelKeyCatcher {
+      id: keyCatcher
+      anchors.fill: parent
+      onCloseRequested: {
+        if (root.qrWaiting) root.cancelQrLogin()
+        root.close()
+      }
+      onTextKey: function(key) {
+        if (key === "a") root.startAddCamera()
+        else if (key === "r") root.refreshSnapshots()
+        else if (key === "d") root.discoverCameras()
+        else if (key === "Escape") { root.editing = null; root.confirmingDelete = -1 }
+      }
+      onMoveRequested: function(dx, dy) {
+        if (dy === 0) return
+        var bottom = Math.max(0, scroller.contentHeight - scroller.height)
+        scroller.contentY = Math.max(0, Math.min(bottom, scroller.contentY + dy * Style.space(48)))
+      }
+
+      Flickable {
+        id: scroller
+        anchors.fill: parent
+        contentWidth: width
+        contentHeight: column.implicitHeight
+        clip: true
+        boundsBehavior: Flickable.StopAtBounds
+        flickableDirection: Flickable.VerticalFlick
+        interactive: contentHeight > height
+        ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
+
+        Column {
+          id: column
+          width: scroller.width
+          spacing: Style.space(12)
+
+          // Header
+          Row {
+            width: parent.width
+            spacing: Style.space(10)
+            Item {
+              width: Style.space(44); height: Style.space(44)
+              anchors.verticalCenter: parent.verticalCenter
+              Image {
+                anchors.fill: parent; anchors.margins: Style.space(4)
+                sourceSize.width: 96; sourceSize.height: 96
+                fillMode: Image.PreserveAspectFit
+                source: Qt.resolvedUrl("omarchy-cameras.svg")
+              }
+            }
+            Column {
+              anchors.verticalCenter: parent.verticalCenter
+              spacing: Style.space(2)
+              width: parent.width - Style.space(44) - Style.space(10)
+              Text {
+                textFormat: Text.PlainText; text: "Cameras"
+                color: root.foreground; font.family: root.fontFamily
+                font.pixelSize: Style.font.subtitle; font.bold: true
+              }
+              Text {
+                textFormat: Text.PlainText
+                text: cameras.length + " camera(s) • " +
+                      (root.micamAuthenticated ? "relay ✓" : "relay off") + " • " +
+                      (root.go2rtcRunning ? "go2rtc ✓" : "go2rtc off")
+                color: root.dim; font.family: root.fontFamily
+                font.pixelSize: Style.font.caption
+              }
+            }
+          }
+
+          // Error banner
+          Banner {
+            visible: root.go2rtcError !== "" || root.micamError !== ""
+            width: parent.width
+            text: root.go2rtcError !== "" ? root.go2rtcError : root.micamError
+            tint: root.urgent
+            onClose: { root.go2rtcError = ""; root.micamError = "" }
+          }
+
+          // QR sign-in card
+          Rectangle {
+            visible: !root.micamAuthenticated && root.micamInstalled && root.micamJavaReady && !root.editing
+            width: parent.width
+            height: qrCardCol.implicitHeight + Style.space(24)
+            radius: Style.cornerRadius
+            color: Qt.rgba(root.accent.r, root.accent.g, root.accent.b, 0.08)
+            border.color: Qt.rgba(root.accent.r, root.accent.g, root.accent.b, 0.4)
+            border.width: 1
+
+            Column {
+              id: qrCardCol
+              anchors.fill: parent; anchors.margins: Style.space(12)
+              spacing: Style.space(10)
+
+              Text {
+                textFormat: Text.PlainText; text: "󰌑  Sign in with Xiaomi"
+                color: root.accent; font.family: root.fontFamily
+                font.pixelSize: Style.font.body; font.bold: true
+              }
+              Text {
+                textFormat: Text.PlainText
+                text: "Scan with the Mi Home app to enable cloud relay. No password, no browser."
+                color: root.dim; font.family: root.fontFamily
+                font.pixelSize: Style.font.caption; wrapMode: Text.WordWrap
+                width: qrCardCol.width
+              }
+              Rectangle {
+                visible: root.qrWaiting
+                width: Math.min(qrCardCol.width, Style.space(220))
+                height: width
+                anchors.horizontalCenter: parent.horizontalCenter
+                radius: Style.cornerRadius
+                color: "white"
+                Image {
+                  anchors.fill: parent; anchors.margins: Style.space(8)
+                  fillMode: Image.PreserveAspectFit
+                  source: root.qrWaiting ? ("file://" + root.runtimeDir + "/qr.png") : ""
+                  cache: false
+                }
+              }
+              Row {
+                visible: root.qrWaiting
+                anchors.horizontalCenter: parent.horizontalCenter
+                spacing: Style.space(8)
+                Text { textFormat: Text.PlainText; text: root.qrStatus; color: root.accent;
+                  font.family: root.fontFamily; font.pixelSize: Style.font.bodySmall }
+              }
+              Button {
+                width: parent.width
+                visible: !root.qrWaiting
+                text: "Sign in via QR"; iconText: "󰒍"
+                bordered: true; foreground: root.foreground
+                onClicked: root.startQrLogin()
+              }
+              Button {
+                width: parent.width
+                visible: root.qrWaiting
+                text: "Cancel"; iconText: "󰜽"; foreground: root.urgent
+                onClicked: root.cancelQrLogin()
+              }
+            }
+          }
+
+          // Missing prerequisite
+          Banner {
+            visible: !root.micamInstalled || !root.micamJavaReady
+            width: parent.width
+            text: !root.micamInstalled
+              ? "micam not built. Run: cd ~/.local/share/micam-src/micam && mise exec -- mvn package"
+              : "Java missing. Run: mise use -g java"
+            tint: root.warn
+          }
+
+          // Discovery status
+          Rectangle {
+            visible: root.discovering
+            width: parent.width
+            height: Style.space(36)
+            radius: Style.cornerRadius
+            color: Qt.rgba(root.accent.r, root.accent.g, root.accent.b, 0.12)
+            border.color: Qt.rgba(root.accent.r, root.accent.g, root.accent.b, 0.4)
+            border.width: 1
+            Row {
+              anchors.fill: parent; anchors.margins: Style.space(10)
+              spacing: Style.space(10)
+              Text {
+                textFormat: Text.PlainText; text: "󰑓"
+                color: root.accent; font.family: root.fontFamily
+                RotationAnimation on rotation { loops: Animation.Infinite; duration: 1500; from: 0; to: 360 }
+              }
+              Text { textFormat: Text.PlainText; text: root.discoverStatus; color: root.accent;
+                font.family: root.fontFamily; font.pixelSize: Style.font.bodySmall }
+            }
+          }
+
+          // Add/Edit form
+          Rectangle {
+            visible: root.editing !== null
+            width: parent.width
+            height: editFormCol.implicitHeight + Style.space(24)
+            radius: Style.cornerRadius
+            color: Qt.rgba(root.foreground.r, root.foreground.g, root.foreground.b, 0.05)
+            border.color: root.accent
+            border.width: 1.5
+
+            Column {
+              id: editFormCol
+              anchors.fill: parent; anchors.margins: Style.space(12)
+              spacing: Style.space(10)
+
+              Text {
+                textFormat: Text.PlainText
+                text: root.editing && root.editing.mode === "edit" ? "Edit Camera" : "Add Camera"
+                color: root.foreground; font.family: root.fontFamily
+                font.pixelSize: Style.font.body; font.bold: true
+              }
+
+              FormField {
+                label: "Name"
+                placeholder: "Front Door"
+                text: root.editing ? root.editing.name : ""
+                onEdited: function(t) { if (root.editing) { root.editing.name = t; root.editing = root.editing } }
+              }
+
+              Row {
+                spacing: Style.space(8)
+                visible: root.editing && root.editing.mode === "add"
+                Text { textFormat: Text.PlainText; text: "Source:"; color: root.dim;
+                  font.family: root.fontFamily; font.pixelSize: Style.font.caption
+                  anchors.verticalCenter: parent.verticalCenter }
+                ToggleButton { text: "Cloud"; checked: root.editing ? root.editing.useCloud : true;
+                  onToggled: if (root.editing) { root.editing.useCloud = true; root.editing = root.editing } }
+                ToggleButton { text: "RTSP URL"; checked: root.editing ? !root.editing.useCloud : false;
+                  onToggled: if (root.editing) { root.editing.useCloud = false; root.editing = root.editing } }
+              }
+
+              FormField {
+                visible: root.editing && root.editing.useCloud
+                label: "Device ID (DID)"
+                placeholder: "1107253535"
+                text: root.editing ? root.editing.did : ""
+                onEdited: function(t) { if (root.editing) { root.editing.did = t; root.editing = root.editing } }
+              }
+              FormField {
+                visible: root.editing && root.editing.useCloud
+                label: "Model (optional)"
+                placeholder: "mxiang.camera.c301"
+                text: root.editing ? root.editing.model : ""
+                onEdited: function(t) { if (root.editing) { root.editing.model = t; root.editing = root.editing } }
+              }
+              FormField {
+                visible: root.editing && !root.editing.useCloud
+                label: "RTSP URL"
+                placeholder: "rtsp://host:554/stream"
+                text: root.editing ? root.editing.url : ""
+                onEdited: function(t) { if (root.editing) { root.editing.url = t; root.editing = root.editing } }
+              }
+              FormField {
+                visible: root.editing && !root.editing.useCloud
+                label: "Snapshot URL (optional)"
+                placeholder: "http://host/snapshot.jpg"
+                text: root.editing ? root.editing.thumbnailUrl : ""
+                onEdited: function(t) { if (root.editing) { root.editing.thumbnailUrl = t; root.editing = root.editing } }
+              }
+
+              Row {
+                width: parent.width
+                spacing: Style.space(8)
+                Button {
+                  width: (parent.width - Style.space(8)) / 2
+                  text: "Cancel"; iconText: "󰜽"; foreground: root.dim
+                  onClicked: root.cancelEdit()
+                }
+                Button {
+                  width: (parent.width - Style.space(8)) / 2
+                  text: root.editing && root.editing.mode === "edit" ? "Save" : "Add"
+                  iconText: "󰄬"; bordered: true; foreground: root.foreground
+                  enabled: root.editing && root.editing.name.length > 0 && root.editing.url.length > 0
+                  onClicked: {
+                    // For cloud cameras, synthesize URL from name if empty
+                    if (root.editing && root.editing.useCloud && !root.editing.url)
+                      root.editing.url = root.go2rtcRtspBase + encodeURIComponent(root.editing.name || "")
+                    root.commitEdit()
+                  }
+                }
+              }
+            }
+          }
+
+          // Delete confirmation
+          Banner {
+            visible: root.confirmingDelete >= 0
+            width: parent.width
+            text: "Delete " + (cameras[confirmingDelete] ? cameras[confirmingDelete].name : "this camera") + "?"
+            tint: root.urgent
+            actions: [
+              { label: "Cancel", onClicked: root.cancelDelete() },
+              { label: "Delete", primary: true, onClicked: root.confirmDelete() }
+            ]
+          }
+
+          PanelSeparator { width: parent.width; foreground: root.foreground; visible: !root.editing && !root.showDiscoveryPicker }
+
+          // Cameras section header + Add button
+          Item {
+            width: parent.width
+            height: Math.max(sectionLabel.implicitHeight, addBtn.implicitHeight)
+            visible: !root.editing && !root.showDiscoveryPicker
+            Text {
+              id: sectionLabel
+              anchors.left: parent.left
+              anchors.verticalCenter: parent.verticalCenter
+              textFormat: Text.PlainText; text: "CAMERAS"
+              color: root.dim; font.family: root.fontFamily
+              font.pixelSize: Style.font.caption; font.bold: true; font.letterSpacing: 1.2
+            }
+            Button {
+              id: addBtn
+              anchors.right: parent.right
+              anchors.verticalCenter: parent.verticalCenter
+              iconText: "󰐕"; text: "Add"
+              foreground: root.accent
+              onClicked: root.startAddCamera()
+            }
+          }
+
+          // Camera rows
+          Column {
+            width: parent.width
+            spacing: Style.space(8)
+            visible: cameras.length > 0 && !root.editing && root.confirmingDelete < 0 && !root.showDiscoveryPicker
+            Repeater {
+              model: cameras
+              delegate: CameraRow {
+                required property var modelData
+                required property int index
+                width: parent.width
+                cameraName: modelData.name
+                cameraModel: modelData.model || ""
+                cameraDid: modelData.did || ""
+                hasUrl: !!(modelData.url)
+                snapshotUrl: modelData.thumbnailUrl || ""
+                state: root.stateOf(root.streamIdOf(index))
+                stateDetail: root.detailOf(root.streamIdOf(index))
+                relayActive: modelData.did ? root.serviceActiveFor(modelData.did) : false
+                isFirst: index === 0
+                isLast: index === cameras.length - 1
+                onPlay: root.openCamera(index)
+                onEdit: root.startEditCamera(index)
+                onDeleteCamera: root.requestDelete(index)
+                onMoveUp: root.moveCamera(index, -1)
+                onMoveDown: root.moveCamera(index, 1)
+              }
+            }
+          }
+
+          // Empty state
+          Text {
+            visible: cameras.length === 0 && !root.editing && !root.showDiscoveryPicker
+            width: parent.width
+            text: root.go2rtcRunning
+              ? "No cameras. Click Add, or Discover from Xiaomi Cloud below."
+              : "go2rtc is not running. Start it below."
+            color: root.dim; font.family: root.fontFamily
+            font.pixelSize: Style.font.bodySmall; wrapMode: Text.WordWrap
+            horizontalAlignment: Text.AlignHCenter
+          }
+
+          // Discovery picker
+          Rectangle {
+            visible: root.showDiscoveryPicker && !root.editing
+            width: parent.width
+            height: Math.min(discoveredDevices.length, 8) * Style.space(46) + Style.space(100)
+            radius: Style.cornerRadius
+            color: Qt.rgba(root.accent.r, root.accent.g, root.accent.b, 0.05)
+            border.color: root.accent
+            border.width: 1
+            Column {
+              anchors.fill: parent; anchors.margins: Style.space(10)
+              spacing: Style.space(6)
+              Text {
+                textFormat: Text.PlainText
+                text: "Xiaomi cameras (" + discoveredDevices.length + ")"
+                color: root.accent; font.family: root.fontFamily
+                font.pixelSize: Style.font.body; font.bold: true
+              }
+              Repeater {
+                model: discoveredDevices
+                delegate: Item {
+                  required property var modelData
+                  width: parent.width
+                  height: Style.space(40)
+
+                  readonly property string did: root.extractDid(modelData.url)
+                  readonly property bool added: root.cameraAlreadyHasDid(did)
+
+                  Row {
+                    anchors.fill: parent
+                    spacing: Style.space(8)
+                    Rectangle {
+                      width: Style.space(28); height: Style.space(28)
+                      radius: Style.cornerRadius
+                      anchors.verticalCenter: parent.verticalCenter
+                      color: added ? Qt.rgba(root.dim.r, root.dim.g, root.dim.b, 0.15)
+                                  : Qt.rgba(root.accent.r, root.accent.g, root.accent.b, 0.2)
+                      Text {
+                        anchors.centerIn: parent
+                        textFormat: Text.PlainText
+                        text: added ? "✓" : "󰄀"
+                        color: added ? root.dim : root.accent
+                        font.family: root.fontFamily
+                        font.pixelSize: Style.font.bodySmall
+                      }
+                    }
+                    Column {
+                      anchors.verticalCenter: parent.verticalCenter
+                      width: parent.width - Style.space(28) - addOneBtn.implicitWidth - parent.spacing * 2
+                      spacing: 0
+                      Text {
+                        textFormat: Text.PlainText; text: modelData.name
+                        color: added ? root.dim : root.foreground
+                        font.family: root.fontFamily; font.pixelSize: Style.font.body
+                        elide: Text.ElideRight; width: parent.width
+                      }
+                      Text {
+                        textFormat: Text.PlainText; text: modelData.info || ""
+                        color: root.dim; font.family: root.fontFamily
+                        font.pixelSize: Style.font.caption
+                        elide: Text.ElideRight; width: parent.width
+                      }
+                    }
+                    Button {
+                      id: addOneBtn
+                      anchors.verticalCenter: parent.verticalCenter
+                      text: added ? "Added" : "Add"
+                      enabled: !added
+                      foreground: added ? root.dim : root.accent
+                      onClicked: root.pickDiscoveredDevice(modelData)
+                    }
+                  }
+                }
+              }
+              Row {
+                width: parent.width
+                spacing: Style.space(8)
+                Button {
+                  width: (parent.width - Style.space(8)) / 2
+                  text: "Add all new"; iconText: "󰐕"; bordered: true; foreground: root.accent
+                  enabled: discoveredDevices.some(function(d) { return !root.cameraAlreadyHasDid(root.extractDid(d.url)) })
+                  onClicked: root.addAllNewDiscovered()
+                }
+                Button {
+                  width: (parent.width - Style.space(8)) / 2
+                  text: "Done"; foreground: root.dim
+                  onClicked: { root.showDiscoveryPicker = false; discoveredDevices = [] }
+                }
+              }
+            }
+          }
+
+          PanelSeparator { width: parent.width; foreground: root.foreground; visible: !root.editing }
+
+          // Actions
+          Column {
+            width: parent.width
+            spacing: Style.space(8)
+            visible: !root.editing && !root.showDiscoveryPicker
+
+            Button {
+              width: parent.width
+              iconText: "󰍉"
+              text: discovering ? "Discovering…" : "Discover from Xiaomi Cloud"
+              enabled: go2rtcRunning && !discovering
+              bordered: true; foreground: root.foreground
+              onClicked: root.discoverCameras()
+            }
+            Row {
+              width: parent.width
+              spacing: Style.space(8)
+              Button {
+                width: (parent.width - Style.space(16)) / 3
+                iconText: "󰑓"; text: "Refresh"; foreground: root.foreground
+                enabled: !discovering
+                onClicked: root.refreshSnapshots()
+              }
+              Button {
+                width: (parent.width - Style.space(16)) / 3
+                iconText: "󰈹"; text: "go2rtc UI"
+                enabled: go2rtcRunning; foreground: root.foreground
+                onClicked: root.openGo2rtcWebUi()
+              }
+              Button {
+                width: (parent.width - Style.space(16)) / 3
+                iconText: go2rtcRunning ? "󰓇" : "󰐊"
+                text: go2rtcRunning ? "go2rtc On" : "Start go2rtc"
+                enabled: !go2rtcRunning; foreground: root.foreground
+                onClicked: root.startGo2rtc()
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // Inline banner
+  component Banner: Rectangle {
+    id: banner
+    property string text: ""
+    property color tint: root.urgent
+    property var actions: []
+    signal close()
+    implicitHeight: Math.max(bannerRow.implicitHeight, bannerCol.implicitHeight) + Style.space(20)
+    radius: Style.cornerRadius
+    color: Qt.rgba(banner.tint.r, banner.tint.g, banner.tint.b, 0.1)
+    border.color: Qt.rgba(banner.tint.r, banner.tint.g, banner.tint.b, 0.4)
+    border.width: 1
+
+    Row {
+      id: bannerRow
+      anchors.fill: parent
+      anchors.margins: Style.space(10)
+      spacing: Style.space(8)
+
+      Text {
+        textFormat: Text.PlainText; text: "!"
+        color: banner.tint; font.family: root.fontFamily; font.bold: true
+        font.pixelSize: Style.font.body
+        anchors.verticalCenter: parent.verticalCenter
+      }
+      Column {
+        id: bannerCol
+        width: bannerRow.width - Style.space(20) - actionsRow.width - (banner.actions.length ? Style.space(8) : 0)
+        spacing: Style.space(6)
+        anchors.verticalCenter: parent.verticalCenter
+        Text {
+          textFormat: Text.PlainText; text: banner.text
+          color: banner.tint; font.family: root.fontFamily
+          font.pixelSize: Style.font.bodySmall; wrapMode: Text.WordWrap
+          width: bannerCol.width
+        }
+      }
+      Row {
+        id: actionsRow
+        anchors.verticalCenter: parent.verticalCenter
+        spacing: Style.space(6)
+        visible: banner.actions.length > 0
+        Repeater {
+          model: banner.actions
+          delegate: Button {
+            required property var modelData
+            text: modelData.label
+            foreground: modelData.primary ? banner.tint : root.dim
+            onClicked: modelData.onClicked()
+          }
+        }
+        Button {
+          visible: banner.actions.length === 0
+          iconText: "󰅚"
+          foreground: banner.tint
+          onClicked: banner.close()
+        }
+      }
+    }
+  }
+
+  // Form field
+  component FormField: Column {
+    id: field
+    property string label: ""
+    property string placeholder: ""
+    property string text: ""
+    signal edited(string value)
+    width: parent ? parent.width : 200
+    spacing: Style.space(4)
+    Text {
+      textFormat: Text.PlainText; text: field.label
+      color: root.dim; font.family: root.fontFamily
+      font.pixelSize: Style.font.caption; font.bold: true
+    }
+    Rectangle {
+      width: field.width
+      height: input.implicitHeight + Style.space(16)
+      radius: Style.cornerRadius
+      color: Qt.rgba(0, 0, 0, 0.25)
+      border.color: input.activeFocus ? root.accent : Qt.rgba(root.foreground.r, root.foreground.g, root.foreground.b, 0.15)
+      border.width: 1
+      TextField {
+        id: input
+        anchors.fill: parent; anchors.margins: Style.space(8)
+        placeholderText: field.placeholder
+        placeholderTextColor: Qt.rgba(root.foreground.r, root.foreground.g, root.foreground.b, 0.4)
+        text: field.text
+        color: root.foreground
+        background: null
+        font.family: root.fontFamily; font.pixelSize: Style.font.body
+        onTextChanged: if (text !== field.text) field.edited(text)
+      }
+    }
+  }
+
+  // Toggle button (segmented)
+  component ToggleButton: Rectangle {
+    id: toggle
+    property string text: ""
+    property bool checked: false
+    signal toggled()
+    width: toggleText.implicitWidth + Style.space(18)
+    height: toggleText.implicitHeight + Style.space(10)
+    radius: Style.cornerRadius
+    color: checked ? Qt.rgba(root.accent.r, root.accent.g, root.accent.b, 0.2) : "transparent"
+    border.color: checked ? root.accent : Qt.rgba(root.foreground.r, root.foreground.g, root.foreground.b, 0.2)
+    border.width: 1
+    Text {
+      id: toggleText
+      anchors.centerIn: parent
+      textFormat: Text.PlainText; text: toggle.text
+      color: toggle.checked ? root.accent : root.dim
+      font.family: root.fontFamily; font.pixelSize: Style.font.bodySmall
+      font.bold: toggle.checked
+    }
+    MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: toggle.toggled() }
+  }
+
+  // Camera row
+  component CameraRow: Rectangle {
+    id: row
+    property string cameraName: ""
+    property string cameraModel: ""
+    property string cameraDid: ""
+    property bool hasUrl: false
+    property string snapshotUrl: ""
+    property string state: "unknown"
+    property string stateDetail: ""
+    property bool relayActive: false
+    property bool isFirst: false
+    property bool isLast: false
+    signal play()
+    signal edit()
+    signal deleteCamera()
+    signal moveUp()
+    signal moveDown()
+
+    readonly property color stateColor: {
+      if (state === "online") return root.ok
+      if (state === "error") return root.urgent
+      if (state === "probing") return root.accent
+      return root.dim
+    }
+
+    height: Style.space(72)
+    radius: Style.cornerRadius
+    color: hoverArea.containsMouse
+      ? Qt.rgba(root.accent.r, root.accent.g, root.accent.b, 0.08)
+      : Qt.rgba(root.foreground.r, root.foreground.g, root.foreground.b, 0.04)
+    border.color: state === "error"
+      ? Qt.rgba(root.urgent.r, root.urgent.g, root.urgent.b, 0.4)
+      : (hoverArea.containsMouse
+        ? Qt.rgba(root.accent.r, root.accent.g, root.accent.b, 0.4)
+        : Qt.rgba(root.foreground.r, root.foreground.g, root.foreground.b, 0.08))
+    border.width: 1
+
+    Behavior on color { ColorAnimation { duration: Style.duration(120) } }
+    Behavior on border.color { ColorAnimation { duration: Style.duration(120) } }
+
+    Row {
+      anchors.fill: parent
+      anchors.leftMargin: Style.space(10); anchors.rightMargin: Style.space(8)
+      spacing: Style.space(10)
+
+      Rectangle {
+        id: thumb
+        anchors.verticalCenter: parent.verticalCenter
+        width: Style.space(56); height: Style.space(42)
+        radius: Style.cornerRadius
+        color: Qt.rgba(root.foreground.r, root.foreground.g, root.foreground.b, 0.06)
+        clip: true
+        Image {
+          anchors.fill: parent
+          fillMode: Image.PreserveAspectCrop
+          source: row.snapshotUrl
+          sourceSize.width: width * 2; sourceSize.height: height * 2
+          cache: false; asynchronous: true
+          visible: status === Image.Ready
+        }
+        Text {
+          anchors.centerIn: parent
+          visible: !(thumb.children.length > 0 && thumb.children[0].status === Image.Ready)
+          textFormat: Text.PlainText; text: "󰄀"
+          color: root.dim; font.family: root.fontFamily; font.pixelSize: Style.font.body
+        }
+        Rectangle {
+          anchors.bottom: parent.bottom; anchors.right: parent.right
+          anchors.margins: 3
+          width: Style.space(8); height: width; radius: width / 2
+          visible: row.state !== "unknown"
+          color: row.stateColor
+          border.color: Qt.rgba(0, 0, 0, 0.4); border.width: 1
+        }
+      }
+
+      Column {
+        anchors.verticalCenter: parent.verticalCenter
+        width: parent.width - thumb.width - actionsRow.implicitWidth - parent.spacing * 2 - 20
+        spacing: Style.space(2)
+        Text {
+          textFormat: Text.PlainText; text: row.cameraName
+          color: root.foreground; font.family: root.fontFamily
+          font.pixelSize: Style.font.body; font.bold: true
+          elide: Text.ElideRight; width: parent.width
+        }
+        Text {
+          textFormat: Text.PlainText
+          text: row.stateDetail !== ""
+            ? row.stateDetail
+            : (row.relayActive ? "☁ Cloud relay ready" : (row.cameraDid ? row.cameraModel : "RTSP"))
+          color: row.stateDetail !== "" ? row.stateColor : root.dim
+          font.family: root.fontFamily; font.pixelSize: Style.font.caption
+          elide: Text.ElideRight; width: parent.width
+        }
+      }
+
+      Row {
+        id: actionsRow
+        anchors.verticalCenter: parent.verticalCenter
+        spacing: Style.space(4)
+        IconAction {
+          glyph: "󰐊"; tooltip: "Play"
+          accentColor: root.ok
+          interactive: row.hasUrl
+          onTriggered: row.play()
+        }
+        IconAction {
+          glyph: "󰏫"; tooltip: "Edit"
+          shown: hoverArea.containsMouse
+          onTriggered: row.edit()
+        }
+        IconAction {
+          glyph: "󰕡"; tooltip: "Move up"
+          shown: hoverArea.containsMouse && !row.isFirst
+          onTriggered: row.moveUp()
+        }
+        IconAction {
+          glyph: "󰕢"; tooltip: "Move down"
+          shown: hoverArea.containsMouse && !row.isLast
+          onTriggered: row.moveDown()
+        }
+        IconAction {
+          glyph: "󰧧"; tooltip: "Delete"
+          iconColor: root.urgent; accentColor: root.urgent
+          shown: hoverArea.containsMouse
+          onTriggered: row.deleteCamera()
+        }
+      }
+    }
+
+    MouseArea {
+      id: hoverArea
+      anchors.fill: parent
+      hoverEnabled: true
+      acceptedButtons: Qt.NoButton
+      cursorShape: Qt.PointingHandCursor
+    }
+  }
+
+  // Small square icon button
+  component IconAction: Rectangle {
+    id: act
+    property string glyph: ""
+    property string tooltip: ""
+    property color iconColor: root.foreground
+    property color accentColor: root.accent
+    property bool interactive: true
+    property bool shown: true
+    signal triggered()
+    width: act.glyph.length > 0 ? Style.space(32) : 0
+    height: Style.space(32)
+    visible: act.shown
+    radius: Style.cornerRadius
+    opacity: act.interactive ? 1 : 0.35
+    color: actHover.containsMouse && act.interactive
+      ? Qt.rgba(act.accentColor.r, act.accentColor.g, act.accentColor.b, 0.18)
+      : "transparent"
+    Text {
+      anchors.centerIn: parent
+      textFormat: Text.PlainText; text: act.glyph
+      color: act.iconColor
+      font.family: root.fontFamily; font.pixelSize: Style.font.body
+    }
+    ToolTip {
+      visible: act.tooltip !== "" && actHover.containsMouse
+      text: act.tooltip
+      delay: 400
+    }
+    MouseArea {
+      id: actHover
+      anchors.fill: parent
+      enabled: act.interactive
+      hoverEnabled: true
+      cursorShape: enabled ? Qt.PointingHandCursor : Qt.ArrowCursor
+      onClicked: if (act.interactive) act.triggered()
+    }
+  }
+}

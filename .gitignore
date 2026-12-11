@@ -1,0 +1,3 @@
+# Screenshots are welcome locally but only preview.png ships (the marketplace listing card image).
+*.png
+!preview.png

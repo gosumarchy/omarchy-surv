@@ -1,0 +1,59 @@
+{
+  "schemaVersion": 1,
+  "id": "gosumarchy.surv",
+  "name": "Surv",
+  "version": "1.0.0",
+  "author": "gosumarchy",
+  "license": "MIT",
+  "homepage": "https://github.com/gosumarchy/omarchy-surv",
+  "repository": "https://github.com/gosumarchy/omarchy-surv",
+  "description": "Surveillance camera viewer in the bar — any RTSP camera plus Xiaomi cloud, powered by go2rtc with a QR-based cloud relay",
+  "kinds": ["bar-widget"],
+  "entryPoints": { "barWidget": "CameraWidget.qml" },
+  "barWidget": {
+    "displayName": "Surv",
+    "description": "Live feeds from your cameras. Left click to open the panel.",
+    "category": "Tools",
+    "allowMultiple": false,
+    "defaultSection": "right",
+    "defaults": {
+      "refreshIntervalSec": 30,
+      "region": "de",
+      "cameras": []
+    },
+    "schema": [
+      {
+        "key": "refreshIntervalSec",
+        "type": "integer",
+        "label": "Refresh interval (seconds)",
+        "min": 10,
+        "max": 3600,
+        "step": 10,
+        "defaultValue": 30
+      },
+      {
+        "key": "region",
+        "type": "string",
+        "label": "Xiaomi cloud region",
+        "defaultValue": "de",
+        "options": ["de", "cn", "us", "sg", "ru", "tw", "i2"]
+      },
+      {
+        "key": "cameras",
+        "type": "array",
+        "label": "Cameras",
+        "items": {
+          "type": "object",
+          "properties": {
+            "name": { "type": "string", "label": "Name" },
+            "url": { "type": "string", "label": "RTSP URL" },
+            "did": { "type": "string", "label": "Xiaomi Device ID (cloud cameras only)" },
+            "model": { "type": "string", "label": "Xiaomi Model" },
+            "thumbnailUrl": { "type": "string", "label": "Snapshot URL" }
+          },
+          "required": ["name", "url"]
+        }
+      }
+    ]
+  }
+}
