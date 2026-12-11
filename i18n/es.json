@@ -54,5 +54,16 @@
   "tooltip.delete": "Eliminar",
   "tooltip.moveUp": "Subir",
   "tooltip.moveDown": "Bajar",
-  "form.sourceVendorHint": "Fuente go2rtc de este fabricante — docs del módulo:"
+  "form.sourceVendorHint": "Fuente go2rtc de este fabricante — docs del módulo:",
+  "panel.quit": "Cerrar",
+  "panel.alertsOn": "Alertas: activadas",
+  "panel.alertsOff": "Alertas: desactivadas",
+  "panel.testAlert": "Probar sonido",
+  "tooltip.alertOn": "Activar alertas para esta cámara",
+  "tooltip.alertOff": "Desactivar alertas para esta cámara",
+  "form.alertsOn": "Alertas de esta cámara: activadas",
+  "form.alertsOff": "Alertas de esta cámara: desactivadas",
+  "notif.motion": "Movimiento detectado",
+  "notif.person": "Persona detectada",
+  "notif.sound": "Sonido detectado"
 }

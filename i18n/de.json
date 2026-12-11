@@ -54,5 +54,16 @@
   "tooltip.delete": "Löschen",
   "tooltip.moveUp": "Nach oben",
   "tooltip.moveDown": "Nach unten",
-  "form.sourceVendorHint": "go2rtc-Quelle für diesen Anbieter — Modul-Doku:"
+  "form.sourceVendorHint": "go2rtc-Quelle für diesen Anbieter — Modul-Doku:",
+  "panel.quit": "Schließen",
+  "panel.alertsOn": "Alarm: An",
+  "panel.alertsOff": "Alarm: Aus",
+  "panel.testAlert": "Ton testen",
+  "tooltip.alertOn": "Alarme für diese Kamera aktivieren",
+  "tooltip.alertOff": "Alarme für diese Kamera deaktivieren",
+  "form.alertsOn": "Alarme für diese Kamera: an",
+  "form.alertsOff": "Alarme für diese Kamera: aus",
+  "notif.motion": "Bewegung erkannt",
+  "notif.person": "Person erkannt",
+  "notif.sound": "Geräusch erkannt"
 }

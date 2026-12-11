@@ -54,5 +54,16 @@
   "tooltip.delete": "Delete",
   "tooltip.moveUp": "Move up",
   "tooltip.moveDown": "Move down",
-  "form.sourceVendorHint": "go2rtc source for this vendor — module docs:"
+  "form.sourceVendorHint": "go2rtc source for this vendor — module docs:",
+  "panel.quit": "Close",
+  "panel.alertsOn": "Alerts: On",
+  "panel.alertsOff": "Alerts: Off",
+  "panel.testAlert": "Test sound",
+  "tooltip.alertOn": "Enable alerts for this camera",
+  "tooltip.alertOff": "Disable alerts for this camera",
+  "form.alertsOn": "Alerts for this camera: on",
+  "form.alertsOff": "Alerts for this camera: off",
+  "notif.motion": "Motion detected",
+  "notif.person": "Person detected",
+  "notif.sound": "Sound detected"
 }

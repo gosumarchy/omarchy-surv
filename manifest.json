@@ -2,12 +2,12 @@
   "schemaVersion": 1,
   "id": "gosumarchy.surv",
   "name": "Surv",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "author": "gosumarchy",
   "license": "MIT",
   "homepage": "https://github.com/gosumarchy/omarchy-surv",
   "repository": "https://github.com/gosumarchy/omarchy-surv",
-  "description": "Surveillance camera viewer in the bar — any RTSP camera plus Xiaomi cloud, powered by go2rtc with a QR-based cloud relay",
+  "description": "Surveillance camera viewer in the bar — any RTSP camera plus Xiaomi cloud via go2rtc, with per-kind motion/person sound alerts",
   "kinds": ["bar-widget"],
   "entryPoints": { "barWidget": "CameraWidget.qml" },
   "barWidget": {
@@ -19,7 +19,15 @@
     "defaults": {
       "refreshIntervalSec": 30,
       "region": "de",
-      "cameras": []
+      "cameras": [],
+      "alertsEnabled": false,
+      "alertPollSec": 10,
+      "alertThreshold": 6,
+      "alertCooldownSec": 120,
+      "frigateUrl": "",
+      "soundMotion": "/usr/share/sounds/freedesktop/stereo/bell.oga",
+      "soundPerson": "/usr/share/sounds/freedesktop/stereo/dialog-warning.oga",
+      "alertsNotify": true
     },
     "schema": [
       {
@@ -30,6 +38,63 @@
         "max": 3600,
         "step": 10,
         "defaultValue": 30
+      },
+      {
+        "key": "alertsEnabled",
+        "type": "boolean",
+        "label": "Motion/person alerts (sound)",
+        "defaultValue": false
+      },
+      {
+        "key": "alertPollSec",
+        "type": "integer",
+        "label": "Alert poll interval (seconds)",
+        "min": 5,
+        "max": 60,
+        "step": 5,
+        "defaultValue": 10
+      },
+      {
+        "key": "alertThreshold",
+        "type": "integer",
+        "label": "Motion sensitivity (% of frame changed)",
+        "min": 1,
+        "max": 40,
+        "step": 1,
+        "defaultValue": 6
+      },
+      {
+        "key": "alertCooldownSec",
+        "type": "integer",
+        "label": "Alert cooldown per camera (seconds)",
+        "min": 5,
+        "max": 900,
+        "step": 5,
+        "defaultValue": 120
+      },
+      {
+        "key": "alertsNotify",
+        "type": "boolean",
+        "label": "Also show desktop notifications",
+        "defaultValue": true
+      },
+      {
+        "key": "soundMotion",
+        "type": "string",
+        "label": "Motion sound (file path)",
+        "defaultValue": "/usr/share/sounds/freedesktop/stereo/bell.oga"
+      },
+      {
+        "key": "soundPerson",
+        "type": "string",
+        "label": "Person sound (file path)",
+        "defaultValue": "/usr/share/sounds/freedesktop/stereo/dialog-warning.oga"
+      },
+      {
+        "key": "frigateUrl",
+        "type": "string",
+        "label": "Frigate URL (optional, for person labels)",
+        "defaultValue": ""
       },
       {
         "key": "region",
@@ -51,7 +116,8 @@
             "source": { "type": "string", "label": "go2rtc source string (rtsp/tuya/wyze/…)" },
             "did": { "type": "string", "label": "Xiaomi Device ID (cloud cameras only)" },
             "model": { "type": "string", "label": "Xiaomi Model" },
-            "thumbnailUrl": { "type": "string", "label": "Snapshot URL" }
+            "thumbnailUrl": { "type": "string", "label": "Snapshot URL" },
+            "alerts": { "type": "boolean", "label": "Alerts for this camera" }
           },
           "required": ["name", "url"]
         }

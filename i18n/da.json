@@ -54,5 +54,16 @@
   "tooltip.delete": "Slet",
   "tooltip.moveUp": "Flyt op",
   "tooltip.moveDown": "Flyt ned",
-  "form.sourceVendorHint": "go2rtc-kilde for denne leverandør — moduldokumentation:"
+  "form.sourceVendorHint": "go2rtc-kilde for denne leverandør — moduldokumentation:",
+  "panel.quit": "Luk",
+  "panel.alertsOn": "Alarmer: til",
+  "panel.alertsOff": "Alarmer: fra",
+  "panel.testAlert": "Test lyd",
+  "tooltip.alertOn": "Aktiver alarmer for dette kamera",
+  "tooltip.alertOff": "Deaktiver alarmer for dette kamera",
+  "form.alertsOn": "Alarmer for dette kamera: til",
+  "form.alertsOff": "Alarmer for dette kamera: fra",
+  "notif.motion": "Bevægelse registreret",
+  "notif.person": "Person registreret",
+  "notif.sound": "Lyd registreret"
 }

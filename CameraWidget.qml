@@ -46,6 +46,31 @@ Panel {
   readonly property string go2rtcServiceName: "go2rtc"
   readonly property var regions: ["de", "cn", "us", "sg", "ru", "tw", "i2"]
 
+  // === ALERTS ===
+  // Master switch is opt-in; sounds come from the freedesktop theme by
+  // default and are overridable per kind via settings. Events reach the
+  // plugin from three sources: the built-in snapshot motion-differ (works on
+  // any streamed camera, incl. Xiaomi), the Frigate events API (real person/
+  // motion/sound labels), and shell IPC (omarchy-shell gosumarchy.surv …)
+  // for any external automation.
+  property bool alertsEnabled: setting("alertsEnabled", false) === true
+  readonly property int alertPollSec: Math.max(5, setting("alertPollSec", 10))
+  readonly property int alertThreshold: clampInt(setting("alertThreshold", 6), 1, 40)
+  readonly property int alertCooldownSec: Math.max(5, setting("alertCooldownSec", 120))
+  readonly property string frigateUrl: String(setting("frigateUrl", "")).replace(/\/+$/, "")
+  readonly property string soundMotion: String(setting("soundMotion",
+    "/usr/share/sounds/freedesktop/stereo/bell.oga"))
+  readonly property string soundPerson: String(setting("soundPerson",
+    "/usr/share/sounds/freedesktop/stereo/dialog-warning.oga"))
+  property bool alertsNotify: setting("alertsNotify", true) === true
+
+  property var alertBaseline: ({})      // camera -> sampled pixel array
+  property var alertFiredAt: ({})       // camera|kind -> timestamp ms
+  property int alertCursor: 0
+  property bool alertBusy: false
+  property string alertPendingCam: ""
+  property int frigateMaxId: 0          // newest Frigate event id already handled
+
   // Runtime temp directory (private, mode 0700). Uses XDG_RUNTIME_DIR when set.
   readonly property string runtimeDir: (Quickshell.env("XDG_RUNTIME_DIR") || (Quickshell.env("HOME") + "/.cache")) + "/omarchy-cameras"
 
@@ -102,9 +127,142 @@ Panel {
   // === PERSISTENCE ===
   function persist() {
     if (root.bar && root.bar.shell && typeof root.bar.shell.updateEntryInline === "function") {
-      var entry = { id: root.moduleName, cameras: cameras, region: micamRegion, refreshIntervalSec: refreshIntervalSec }
+      var entry = {
+        id: root.moduleName, cameras: cameras, region: micamRegion,
+        refreshIntervalSec: refreshIntervalSec,
+        alertsEnabled: alertsEnabled, alertPollSec: alertPollSec,
+        alertThreshold: alertThreshold, alertCooldownSec: alertCooldownSec,
+        frigateUrl: frigateUrl, soundMotion: soundMotion,
+        soundPerson: soundPerson, alertsNotify: alertsNotify
+      }
       root.bar.shell.updateEntryInline(root.moduleName, entry)
     }
+  }
+
+  // === ALERT LOGIC ===
+  function clampInt(v, lo, hi) {
+    var n = parseInt(v, 10)
+    if (isNaN(n)) n = lo
+    return Math.max(lo, Math.min(hi, n))
+  }
+
+  // Camera names arriving from external event sources (Frigate, shell IPC)
+  // are untrusted: strip control characters and markup-shapable ones before
+  // they reach any text sink or notification.
+  function safeCamName(s) {
+    var t = String(s || "")
+    t = t.replace(/[\u0000-\u001f\u007f]/g, "")
+    t = t.replace(/[<>&]/g, "")
+    return t.trim().substring(0, 64)
+  }
+
+  function eventKey(cam, kind) { return cam + "\u0000" + kind }
+
+  function triggerEvent(cam, kind) {
+    var name = safeCamName(cam)
+    if (!name) return
+    var k = String(kind || "motion")
+    if (k !== "person" && k !== "sound") k = "motion"
+    if (!alertsEnabled) return
+
+    var now = Date.now()
+    var key = eventKey(name, k)
+    var last = alertFiredAt[key] || 0
+    if (now - last < alertCooldownSec * 1000) return
+    var fired = ({})
+    for (var kk in alertFiredAt) fired[kk] = alertFiredAt[kk]
+    fired[key] = now
+    alertFiredAt = fired
+
+    // Distinct sound per event kind, via PipeWire.
+    var file = (k === "person") ? soundPerson : soundMotion
+    if (file.length > 0)
+      Quickshell.execDetached(["pw-play", file])
+
+    if (alertsNotify) {
+      var title = (k === "person") ? strings.t("notif.person")
+          : (k === "sound") ? strings.t("notif.sound") : strings.t("notif.motion")
+      Quickshell.execDetached(["omarchy-notification-send", "Surv", title + " — " + name])
+    }
+  }
+
+  function toggleCameraAlerts(index) {
+    var list = cameras.slice()
+    if (!list[index]) return
+    list[index] = Object.assign({}, list[index], { alerts: list[index].alerts !== true })
+    cameras = list
+    // Reset baselines so a newly-watched camera calms down from a clean frame.
+    var base = ({})
+    for (var kk in alertBaseline)
+      if (list.some(function(c) { return c.name === kk })) base[kk] = alertBaseline[kk]
+    alertBaseline = base
+    persist()
+  }
+
+  // Motion-differ round-robin: one frame per tick, downscaled and sampled.
+  function alertTick() {
+    if (!alertsEnabled || !go2rtcRunning) return
+    var watched = cameras.filter(function(c) { return c.alerts === true })
+    if (watched.length === 0) return
+    if (alertBusy) return
+    var cam = watched[alertCursor % watched.length]
+    alertCursor++
+    if (!cam || !cam.name) return
+    alertBusy = true
+    alertPendingCam = cam.name
+    alertFrame.source = go2rtcApiUrl + "/frame.jpeg?src="
+        + encodeURIComponent(cam.name) + "&_=" + Date.now()
+  }
+
+  function alertDiff() {
+    // Runs inside the Canvas paint: sample the freshly loaded frame and
+    // compare with the blended baseline for this camera.
+    var ctx = alertCanvas.getContext("2d")
+    if (!ctx || alertFrame.status !== Image.Ready || alertFrame.width <= 0) {
+      alertBusy = false
+      return
+    }
+    ctx.clearRect(0, 0, alertCanvas.width, alertCanvas.height)
+    ctx.drawImage(alertFrame, 0, 0, alertCanvas.width, alertCanvas.height)
+    var img
+    try { img = ctx.getImageData(0, 0, alertCanvas.width, alertCanvas.height) } catch (e) { alertBusy = false; return }
+    var cur = img.data
+    var name = alertPendingCam
+    var prev = alertBaseline[name]
+
+    var total = 0, changed = 0, count = 0
+    var newBase = prev ? prev.slice() : new Array(cur.length)
+    for (var i = 0; i < cur.length; i += 4) {
+      var d = prev ? (Math.abs(cur[i] - newBase[i]) + Math.abs(cur[i+1] - newBase[i+1])
+          + Math.abs(cur[i+2] - newBase[i+2])) / 3 : 0
+      total += d
+      count++
+      // Blend baseline toward the current frame; slow lighting drift follows,
+      // sudden changes stay above it.
+      newBase[i]   = prev ? (newBase[i]   + (cur[i]   - newBase[i])   * 0.25) : cur[i]
+      newBase[i+1] = prev ? (newBase[i+1] + (cur[i+1] - newBase[i+1]) * 0.25) : cur[i+1]
+      newBase[i+2] = prev ? (newBase[i+2] + (cur[i+2] - newBase[i+2]) * 0.25) : cur[i+2]
+      if (d > 28) changed++
+    }
+    var pct = count > 0 ? changed / count * 100 : 0
+    var map = ({})
+    for (var kk in alertBaseline) map[kk] = alertBaseline[kk]
+    map[name] = newBase
+    alertBaseline = map
+
+    if (!prev && pct < alertThreshold) { alertBusy = false; return }  // first frame: seed only
+    if (pct >= alertThreshold) {
+      triggerEvent(name, "motion")
+      // Snap the baseline to the new scene so it does not re-fire until it
+      // changes again.
+      var snapped = ({})
+      for (var k2 in alertBaseline) snapped[k2] = alertBaseline[k2]
+      var flat = []
+      for (var j = 0; j < cur.length; j += 4) { flat.push(cur[j], cur[j+1], cur[j+2], cur[j+3]) }
+      snapped[name] = flat
+      alertBaseline = snapped
+    }
+    alertBusy = false
   }
 
   function refreshAll() { checkMicamStatus(); checkGo2rtcStatus() }
@@ -234,7 +392,7 @@ Panel {
   function startAddCamera() {
     confirmingDelete = -1
     editing = { mode: "add", name: "", url: "", did: "", model: "", thumbnailUrl: "",
-                provider: "cloud", source: "", sourceVendor: "", useCloud: true }
+                provider: "cloud", source: "", sourceVendor: "", alerts: true, useCloud: true }
   }
   function startEditCamera(index) {
     var cam = cameras[index]
@@ -250,6 +408,7 @@ Panel {
       thumbnailUrl: cam.thumbnailUrl || "",
       source: cam.source || "",
       sourceVendor: "",
+      alerts: cam.alerts === true,
       useCloud: provider === "cloud"
     }
   }
@@ -308,7 +467,8 @@ Panel {
       thumbnailUrl: thumb.length > 0 ? thumb
           : go2rtcApiUrl + "/frame.jpeg?src=" + encodeURIComponent(name),
       provider: provider,
-      source: camSource
+      source: camSource,
+      alerts: editing.alerts === true
     }
     var list = cameras.slice()
     var wasAdd = editing.mode === "add"
@@ -978,6 +1138,121 @@ Panel {
   // (QR temp-file cleanup removed: the QR image now loads natively and headers
   // are parsed from stderr, so nothing is written to disk.)
 
+  // === ALERT RUNTIME ===
+  Timer {
+    id: alertTimer
+    interval: root.alertPollSec * 1000
+    repeat: true
+    running: root.alertsEnabled
+    triggeredOnStart: true
+    onTriggered: {
+      root.alertTick()
+      if (root.frigateUrl.length > 0 && !frigatePollProc.running)
+        frigatePollProc.running = true
+    }
+  }
+
+  // Hidden single-slot frame probe for the motion differ.
+  Image {
+    id: alertFrame
+    visible: false
+    cache: false
+    asynchronous: true
+    sourceSize.width: 160
+    onStatusChanged: {
+      if (!root.alertBusy) return
+      if (status === Image.Error) { root.alertBusy = false; return }
+      if (status === Image.Ready) alertCanvas.requestPaint()
+    }
+  }
+
+  Canvas {
+    id: alertCanvas
+    visible: false
+    width: 40
+    height: 30
+    onPaint: root.alertDiff()
+  }
+
+  Process {
+    id: frigatePollProc
+    command: ["curl", "-s", "-m", "8",
+              root.frigateUrl + "/api/events?limit=6&include_thumbnails=0"]
+    stdout: StdioCollector { waitForEnd: true }
+    onExited: function(exitCode) {
+      if (exitCode !== 0) return
+      var text = String(stdout.text)
+      if (text.length === 0 || text.length > 262144) return
+      var events
+      try { events = JSON.parse(text) } catch (e) { return }
+      if (!Array.isArray(events)) return
+      var maxId = root.frigateMaxId
+      for (var i = 0; i < events.length; i++) {
+        var ev = events[i]
+        if (!ev || typeof ev.id !== "string") continue
+        var num = parseInt(ev.id, 10)
+        if (isNaN(num) || num <= root.frigateMaxId) continue
+        if (num > maxId) maxId = num
+        var label = String(ev.label || "motion")
+        var kind = (label === "person") ? "person"
+            : (label === "sound") ? "sound" : "motion"
+        // Only trust cameras the user actually opted in to watch.
+        var cam = root.safeCamName(ev.camera)
+        var known = cameras.some(function(c) {
+          return c.alerts === true && String(c.name) === cam
+        })
+        if (known) root.triggerEvent(cam, kind)
+      }
+      root.frigateMaxId = maxId
+    }
+  }
+
+  // External triggers: any process can fire a named event with one line,
+  //   echo "person Front balcony" | socat - UNIX-CONNECT:<this socket>
+  // (cameras without local RTSP, Home Assistant shell_commands, scripts).
+  // The protocol is "<motion|person|sound> <camera name>\n".
+  readonly property string eventSocketPath: (Quickshell.env("XDG_RUNTIME_DIR")
+      || (Quickshell.env("HOME") + "/.cache")) + "/omarchy-surv-events.sock"
+
+  SocketServer {
+    active: root.alertsEnabled
+    path: root.eventSocketPath
+
+    handler: Socket {
+      id: eventSocket
+
+      parser: SplitParser {
+        splitMarker: "\n"
+        onRead: function(data) {
+          var line = String(data).trim()
+          if (line.length === 0) return
+          var sp = line.indexOf(" ")
+          var kind = (sp === -1 ? line : line.substring(0, sp)).toLowerCase()
+          var cam = sp === -1 ? "Event" : line.substring(sp + 1)
+          if (kind !== "motion" && kind !== "person" && kind !== "sound") {
+            eventSocket.write("bad kind\n")
+            eventSocket.flush()
+            eventSocket.connected = false
+            return
+          }
+          root.triggerEvent(cam, kind)
+          eventSocket.write("ok\n")
+          eventSocket.flush()
+          eventSocket.connected = false
+        }
+      }
+    }
+  }
+
+  // Zero-arg conveniences (this Quickshell's IpcHandler reflects only
+  // argument-less functions): omarchy-shell gosumarchy.surv testPerson
+  IpcHandler {
+    target: "gosumarchy.surv"
+
+    function testMotion(): string { root.triggerEvent("Test", "motion"); return "ok" }
+    function testPerson(): string { root.triggerEvent("Test", "person"); return "ok" }
+  }
+
   // === UI ===
   BarIconButton {
     id: button
@@ -1058,7 +1333,7 @@ Panel {
             Column {
               anchors.verticalCenter: parent.verticalCenter
               spacing: Style.space(2)
-              width: parent.width - Style.space(44) - Style.space(10)
+              width: parent.width - Style.space(44) - Style.space(10) - Style.space(32) - Style.space(10)
               Text {
                 textFormat: Text.PlainText; text: strings.t("panel.title")
                 color: root.foreground; font.family: root.fontFamily
@@ -1072,6 +1347,13 @@ Panel {
                 color: root.dim; font.family: root.fontFamily
                 font.pixelSize: Style.font.caption
               }
+            }
+            IconAction {
+              anchors.verticalCenter: parent.verticalCenter
+              glyph: "󰅖"
+              tooltip: strings.t("panel.quit")
+              iconColor: root.dim
+              onTriggered: root.close()
             }
           }
 
@@ -1348,6 +1630,20 @@ Panel {
                 onEdited: function(t) { if (root.editing) { root.editing.thumbnailUrl = t; root.editing = root.editing } }
               }
 
+              Button {
+                visible: root.editing !== null
+                width: parent.width
+                iconText: root.editing && root.editing.alerts ? "󰂚" : "󰂛"
+                text: root.editing && root.editing.alerts ? strings.t("form.alertsOn") : strings.t("form.alertsOff")
+                foreground: root.editing && root.editing.alerts ? root.accent : root.dim
+                onClicked: {
+                  if (root.editing) {
+                    root.editing.alerts = !(root.editing.alerts === true)
+                    root.editing = root.editing
+                  }
+                }
+              }
+
               Row {
                 width: parent.width
                 spacing: Style.space(8)
@@ -1423,6 +1719,8 @@ Panel {
                 state: root.stateOf(root.streamIdOf(index))
                 stateDetail: root.detailOf(root.streamIdOf(index))
                 relayActive: modelData.did ? root.serviceActiveFor(modelData.did) : false
+                alertOn: modelData.alerts === true
+                onToggleAlerts: root.toggleCameraAlerts(index)
                 isFirst: index === 0
                 isLast: index === cameras.length - 1
                 onPlay: root.openCamera(index)
@@ -1575,6 +1873,29 @@ Panel {
                 text: go2rtcRunning ? strings.t("panel.go2rtcRunning") : strings.t("panel.go2rtcStart")
                 enabled: !go2rtcRunning; foreground: root.foreground
                 onClicked: root.startGo2rtc()
+              }
+            }
+            Row {
+              width: parent.width
+              spacing: Style.space(8)
+              Button {
+                width: (parent.width - Style.space(8)) / 2
+                iconText: root.alertsEnabled ? "󰂚" : "󰂛"
+                text: root.alertsEnabled ? strings.t("panel.alertsOn") : strings.t("panel.alertsOff")
+                foreground: root.alertsEnabled ? root.accent : root.dim
+                bordered: root.alertsEnabled
+                onClicked: {
+                  root.alertsEnabled = !root.alertsEnabled
+                  root.persist()
+                }
+              }
+              Button {
+                width: (parent.width - Style.space(8)) / 2
+                iconText: "󰕾"
+                text: strings.t("panel.testAlert")
+                enabled: root.alertsEnabled
+                foreground: root.foreground
+                onClicked: root.triggerEvent("Test", "person")
               }
             }
           }
@@ -1748,6 +2069,7 @@ Panel {
     property string state: "unknown"
     property string stateDetail: ""
     property bool relayActive: false
+    property bool alertOn: false
     property bool isFirst: false
     property bool isLast: false
     signal play()
@@ -1755,6 +2077,7 @@ Panel {
     signal deleteCamera()
     signal moveUp()
     signal moveDown()
+    signal toggleAlerts()
 
     readonly property color stateColor: {
       if (state === "online") return root.ok
@@ -1844,6 +2167,14 @@ Panel {
           accentColor: root.ok
           interactive: row.hasUrl
           onTriggered: row.play()
+        }
+        IconAction {
+          glyph: row.alertOn ? "󰂚" : "󰂜"
+          tooltip: row.alertOn ? strings.t("tooltip.alertOff") : strings.t("tooltip.alertOn")
+          iconColor: row.alertOn ? root.accent : root.dim
+          accentColor: root.accent
+          shown: row.alertOn || hoverArea.containsMouse
+          onTriggered: row.toggleAlerts()
         }
         IconAction {
           glyph: "󰏫"; tooltip: strings.t("tooltip.edit")

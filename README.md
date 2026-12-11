@@ -120,6 +120,35 @@ through whichever path it exposes:
 4. **Xiaomi / Mi Home** — the native first-class flow, with in-panel QR
    *account* sign-in (micam), because many Xiaomi models lack LAN RTSP.
 
+## Alerts (motion / person sounds)
+
+Opt-in via the bell button in the panel footer (or Setup > Bar > Surv), then
+per-camera with the bell on each row or in the Add form. Each event kind has
+its **own sound** (default: freedesktop `bell.oga` for motion, `dialog-warning.oga`
+for person — both overridable in settings) plus an optional desktop notification.
+
+Three ways events reach Surv:
+
+1. **Built-in motion differ** — Surv periodically samples each watched camera's
+   go2rtc frame and compares it to a blended baseline; a sudden change above
+   the sensitivity fires a `motion` event. Works on **any streamed camera,
+   including Xiaomi** (whose relay exposes no event API).
+2. **Frigate events** — set the optional `frigateUrl` setting and Surv polls
+   `/api/events`, mapping real `person` / `sound` / `motion` labels to the
+   matching sounds. Cameras must carry the same name in Surv and Frigate.
+3. **Event socket** — anything local can fire a named event:
+   ```bash
+   echo "person Front balcony" | socat - UNIX-CONNECT:"$XDG_RUNTIME_DIR/omarchy-surv-events.sock"
+   ```
+   Protocol: `<motion|person|sound> <camera name>` per line. Home Assistant
+   `shell_command`s and camera push automations plug in here. Quick manual
+   checks: `omarchy-shell gosumarchy.surv testPerson` / `testMotion`.
+
+Settings: `alertPollSec` (sample cadence), `alertThreshold` (% of sampled
+pixels changed), `alertCooldownSec` (per camera+kind), `soundMotion`,
+`soundPerson`, `alertsNotify`, `frigateUrl`. Event sources are treated as
+untrusted input: names are sanitized and cameras must be opted-in to fire.
+
 ## Languages
 
 Catalogs ship for English, German, Spanish, Brazilian Portuguese, and Danish,
