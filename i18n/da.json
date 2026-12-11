@@ -1,6 +1,9 @@
 {
   "panel.title": "Cameraer",
-  "panel.count": { "one": "%1 kamera", "other": "%1 kameraer" },
+  "panel.count": {
+    "one": "%1 kamera",
+    "other": "%1 kameraer"
+  },
   "panel.cameras": "KAMERAER",
   "panel.add": "Tilføj",
   "panel.refresh": "Opdater",
@@ -38,7 +41,10 @@
   "form.snapshot": "Snapshot-url (valgfri)",
   "form.add": "Tilføj",
   "form.save": "Gem",
-  "discovery.count": { "one": "Xiaomi-kamera (%1)", "other": "Xiaomi-kameraer (%1)" },
+  "discovery.count": {
+    "one": "Xiaomi-kamera (%1)",
+    "other": "Xiaomi-kameraer (%1)"
+  },
   "discovery.added": "Tilføjet",
   "discovery.addAll": "Tilføj alle nye",
   "tooltip.noCameras": "Ingen cameraer konfigureret",
@@ -47,5 +53,6 @@
   "tooltip.edit": "Rediger",
   "tooltip.delete": "Slet",
   "tooltip.moveUp": "Flyt op",
-  "tooltip.moveDown": "Flyt ned"
+  "tooltip.moveDown": "Flyt ned",
+  "form.sourceVendorHint": "go2rtc-kilde for denne leverandør — moduldokumentation:"
 }

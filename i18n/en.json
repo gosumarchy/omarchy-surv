@@ -1,6 +1,9 @@
 {
   "panel.title": "Cameras",
-  "panel.count": { "one": "%1 camera", "other": "%1 cameras" },
+  "panel.count": {
+    "one": "%1 camera",
+    "other": "%1 cameras"
+  },
   "panel.cameras": "CAMERAS",
   "panel.add": "Add",
   "panel.refresh": "Refresh",
@@ -38,7 +41,10 @@
   "form.snapshot": "Snapshot URL (optional)",
   "form.add": "Add",
   "form.save": "Save",
-  "discovery.count": { "one": "Xiaomi camera (%1)", "other": "Xiaomi cameras (%1)" },
+  "discovery.count": {
+    "one": "Xiaomi camera (%1)",
+    "other": "Xiaomi cameras (%1)"
+  },
   "discovery.added": "Added",
   "discovery.addAll": "Add all new",
   "tooltip.noCameras": "No cameras configured",
@@ -47,5 +53,6 @@
   "tooltip.edit": "Edit",
   "tooltip.delete": "Delete",
   "tooltip.moveUp": "Move up",
-  "tooltip.moveDown": "Move down"
+  "tooltip.moveDown": "Move down",
+  "form.sourceVendorHint": "go2rtc source for this vendor — module docs:"
 }

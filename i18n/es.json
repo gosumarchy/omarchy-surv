@@ -1,6 +1,9 @@
 {
   "panel.title": "Cámaras",
-  "panel.count": { "one": "%1 cámara", "other": "%1 cámaras" },
+  "panel.count": {
+    "one": "%1 cámara",
+    "other": "%1 cámaras"
+  },
   "panel.cameras": "CÁMARAS",
   "panel.add": "Añadir",
   "panel.refresh": "Actualizar",
@@ -38,7 +41,10 @@
   "form.snapshot": "URL de captura (opcional)",
   "form.add": "Añadir",
   "form.save": "Guardar",
-  "discovery.count": { "one": "Cámara Xiaomi (%1)", "other": "Cámaras Xiaomi (%1)" },
+  "discovery.count": {
+    "one": "Cámara Xiaomi (%1)",
+    "other": "Cámaras Xiaomi (%1)"
+  },
   "discovery.added": "Añadida",
   "discovery.addAll": "Añadir todas las nuevas",
   "tooltip.noCameras": "Sin cámaras configuradas",
@@ -47,5 +53,6 @@
   "tooltip.edit": "Editar",
   "tooltip.delete": "Eliminar",
   "tooltip.moveUp": "Subir",
-  "tooltip.moveDown": "Bajar"
+  "tooltip.moveDown": "Bajar",
+  "form.sourceVendorHint": "Fuente go2rtc de este fabricante — docs del módulo:"
 }

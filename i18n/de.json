@@ -1,6 +1,9 @@
 {
   "panel.title": "Kameras",
-  "panel.count": { "one": "%1 Kamera", "other": "%1 Kameras" },
+  "panel.count": {
+    "one": "%1 Kamera",
+    "other": "%1 Kameras"
+  },
   "panel.cameras": "KAMERAS",
   "panel.add": "Hinzufügen",
   "panel.refresh": "Aktualisieren",
@@ -38,7 +41,10 @@
   "form.snapshot": "Snapshot-URL (optional)",
   "form.add": "Hinzufügen",
   "form.save": "Speichern",
-  "discovery.count": { "one": "Xiaomi-Kamera (%1)", "other": "Xiaomi-Kameras (%1)" },
+  "discovery.count": {
+    "one": "Xiaomi-Kamera (%1)",
+    "other": "Xiaomi-Kameras (%1)"
+  },
   "discovery.added": "Hinzugefügt",
   "discovery.addAll": "Alle neuen hinzufügen",
   "tooltip.noCameras": "Keine Kameras konfiguriert",
@@ -47,5 +53,6 @@
   "tooltip.edit": "Bearbeiten",
   "tooltip.delete": "Löschen",
   "tooltip.moveUp": "Nach oben",
-  "tooltip.moveDown": "Nach unten"
+  "tooltip.moveDown": "Nach unten",
+  "form.sourceVendorHint": "go2rtc-Quelle für diesen Anbieter — Modul-Doku:"
 }

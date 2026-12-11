@@ -209,6 +209,22 @@ Panel {
   }
 
   // === CAMERA MANAGEMENT ===
+  // Vendor chip templates for the go2rtc provider. go2rtc registers any of
+  // these lazily; the reference link in the panel points at the exact source
+  // module docs for credential details (some need go2rtc.yaml config).
+  readonly property var vendorTemplates: ({
+    "RTSP": "rtsp://user:pass@192.168.1.10:554/stream",
+    "ONVIF": "onvif://user:pass@192.168.1.10",
+    "Tapo": "tapo://user:pass@192.168.1.10",
+    "Kasa": "kasa://user:pass@192.168.1.10",
+    "Tuya": "tuya:Living room",
+    "Wyze": "wyze:Camera 1",
+    "Ring": "ring:Device ID",
+    "HomeKit": "homekit:Accessory ID",
+    "ISAPI": "isapi://user:pass@192.168.1.10",
+    "DVRIP": "dvrip://user:pass@192.168.1.10"
+  })
+
   // Provider model — everything ultimately registers as a go2rtc stream:
   //   cloud  Xiaomi Mi Home (DID + micam relay; QR account sign-in)
   //   rtsp   direct RTSP URL on the LAN
@@ -218,7 +234,7 @@ Panel {
   function startAddCamera() {
     confirmingDelete = -1
     editing = { mode: "add", name: "", url: "", did: "", model: "", thumbnailUrl: "",
-                provider: "cloud", source: "", useCloud: true }
+                provider: "cloud", source: "", sourceVendor: "", useCloud: true }
   }
   function startEditCamera(index) {
     var cam = cameras[index]
@@ -233,6 +249,7 @@ Panel {
       did: cam.did || "", model: cam.model || "",
       thumbnailUrl: cam.thumbnailUrl || "",
       source: cam.source || "",
+      sourceVendor: "",
       useCloud: provider === "cloud"
     }
   }
@@ -1257,22 +1274,69 @@ Panel {
                 onEdited: function(t) { if (root.editing) { root.editing.url = t; root.editing = root.editing } }
               }
 
-              // Any go2rtc-native source: QR-paired vendor clouds included
+              // Any go2rtc-native source: QR-paired vendor clouds included.
+              // Vendor chips prefill the right scheme template; the field
+              // stays freely editable either way.
+              Flow {
+                id: vendorFlow
+                visible: root.editing && root.editing.provider === "source"
+                width: parent.width
+                spacing: Style.space(4)
+
+                Repeater {
+                  model: Object.keys(root.vendorTemplates)
+                  delegate: Rectangle {
+                    id: chip
+                    required property var modelData
+                    property bool chosen: root.editing && root.editing.sourceVendor === chip.modelData
+                    width: chipLabel.implicitWidth + Style.space(14)
+                    height: chipLabel.implicitHeight + Style.space(6)
+                    radius: height / 2
+                    color: chip.chosen
+                      ? Qt.rgba(root.accent.r, root.accent.g, root.accent.b, 0.22) : "transparent"
+                    border.color: chip.chosen ? root.accent
+                      : Qt.rgba(root.foreground.r, root.foreground.g, root.foreground.b, 0.18)
+                    border.width: 1
+                    Text {
+                      id: chipLabel
+                      anchors.centerIn: parent
+                      textFormat: Text.PlainText; text: chip.modelData
+                      color: chip.chosen ? root.accent : root.dim
+                      font.family: root.fontFamily; font.pixelSize: Style.font.bodySmall
+                      font.bold: chip.chosen
+                    }
+                    MouseArea {
+                      anchors.fill: parent
+                      cursorShape: Qt.PointingHandCursor
+                      onClicked: {
+                        if (!root.editing) return
+                        root.editing.sourceVendor = chip.modelData
+                        root.editing.source = root.vendorTemplates[chip.modelData]
+                        root.editing = root.editing
+                      }
+                    }
+                  }
+                }
+              }
+
+              Text {
+                visible: root.editing && root.editing.provider === "source"
+                width: parent.width
+                textFormat: Text.PlainText
+                text: root.editing && root.editing.sourceVendor.length > 0
+                    ? strings.t("form.sourceVendorHint") + "  go2rtc/internal/" + root.editing.sourceVendor.toLowerCase()
+                    : strings.t("form.sourceHint")
+                color: Qt.alpha(root.dim, 0.85)
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.caption; wrapMode: Text.WordWrap
+              }
+
               FormField {
                 visible: root.editing && root.editing.provider === "source"
                 label: strings.t("form.source")
                 placeholder: "tuya:Living room"
                 text: root.editing ? root.editing.source : ""
                 onEdited: function(t) { if (root.editing) { root.editing.source = t; root.editing = root.editing } }
-              }
-              Text {
-                visible: root.editing && root.editing.provider === "source"
-                width: parent.width
-                textFormat: Text.PlainText
-                text: strings.t("form.sourceHint")
-                color: Qt.alpha(root.dim, 0.85)
-                font.family: root.fontFamily
-                font.pixelSize: Style.font.caption; wrapMode: Text.WordWrap
               }
 
               // Snapshot stays optional: go2rtc can frame-grab by name anyway.
