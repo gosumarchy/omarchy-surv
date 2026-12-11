@@ -1100,22 +1100,49 @@ Panel {
           Rectangle {
             visible: root.editing !== null
             width: parent.width
-            height: editFormCol.implicitHeight + Style.space(24)
+            height: editFormCol.implicitHeight + Style.space(18)
             radius: Style.cornerRadius
-            color: Qt.rgba(root.foreground.r, root.foreground.g, root.foreground.b, 0.05)
-            border.color: root.accent
-            border.width: 1.5
+            color: Qt.rgba(root.foreground.r, root.foreground.g, root.foreground.b, 0.04)
+            border.color: Qt.rgba(root.accent.r, root.accent.g, root.accent.b, 0.45)
+            border.width: 1
 
             Column {
               id: editFormCol
-              anchors.fill: parent; anchors.margins: Style.space(12)
-              spacing: Style.space(10)
+              anchors.fill: parent; anchors.margins: Style.space(9)
+              spacing: Style.space(8)
 
-              Text {
-                textFormat: Text.PlainText
-                text: root.editing && root.editing.mode === "edit" ? "Edit Camera" : "Add Camera"
-                color: root.foreground; font.family: root.fontFamily
-                font.pixelSize: Style.font.body; font.bold: true
+              // Title + close, one compact row
+              Item {
+                width: parent.width
+                height: Math.max(formTitle.implicitHeight, closeBtn.height)
+                Text {
+                  id: formTitle
+                  anchors.left: parent.left
+                  anchors.verticalCenter: parent.verticalCenter
+                  textFormat: Text.PlainText
+                  text: root.editing && root.editing.mode === "edit" ? "Edit Camera" : "Add Camera"
+                  color: root.foreground; font.family: root.fontFamily
+                  font.pixelSize: Style.font.body; font.bold: true
+                }
+                IconAction {
+                  id: closeBtn
+                  anchors.right: parent.right
+                  anchors.verticalCenter: parent.verticalCenter
+                  glyph: "󰅖"; tooltip: "Cancel"
+                  iconColor: root.dim
+                  onTriggered: root.cancelEdit()
+                }
+              }
+
+              // Source switch (add mode only)
+              Segmented {
+                visible: root.editing && root.editing.mode === "add"
+                anchors.horizontalCenter: parent.horizontalCenter
+                index: root.editing && !root.editing.useCloud ? 1 : 0
+                items: ["Cloud", "RTSP URL"]
+                onActivated: function(i) {
+                  if (root.editing) { root.editing.useCloud = (i === 0); root.editing = root.editing }
+                }
               }
 
               FormField {
@@ -1125,32 +1152,28 @@ Panel {
                 onEdited: function(t) { if (root.editing) { root.editing.name = t; root.editing = root.editing } }
               }
 
+              // Cloud: DID + Model side by side to keep the card short
               Row {
+                visible: root.editing && root.editing.useCloud
+                width: parent.width
                 spacing: Style.space(8)
-                visible: root.editing && root.editing.mode === "add"
-                Text { textFormat: Text.PlainText; text: "Source:"; color: root.dim;
-                  font.family: root.fontFamily; font.pixelSize: Style.font.caption
-                  anchors.verticalCenter: parent.verticalCenter }
-                ToggleButton { text: "Cloud"; checked: root.editing ? root.editing.useCloud : true;
-                  onToggled: if (root.editing) { root.editing.useCloud = true; root.editing = root.editing } }
-                ToggleButton { text: "RTSP URL"; checked: root.editing ? !root.editing.useCloud : false;
-                  onToggled: if (root.editing) { root.editing.useCloud = false; root.editing = root.editing } }
+                FormField {
+                  fixedWidth: (parent.width - Style.space(8)) / 2
+                  label: "Device ID (DID)"
+                  placeholder: "1107253535"
+                  text: root.editing ? root.editing.did : ""
+                  onEdited: function(t) { if (root.editing) { root.editing.did = t; root.editing = root.editing } }
+                }
+                FormField {
+                  fixedWidth: (parent.width - Style.space(8)) / 2
+                  label: "Model (optional)"
+                  placeholder: "mxiang.camera.c301"
+                  text: root.editing ? root.editing.model : ""
+                  onEdited: function(t) { if (root.editing) { root.editing.model = t; root.editing = root.editing } }
+                }
               }
 
-              FormField {
-                visible: root.editing && root.editing.useCloud
-                label: "Device ID (DID)"
-                placeholder: "1107253535"
-                text: root.editing ? root.editing.did : ""
-                onEdited: function(t) { if (root.editing) { root.editing.did = t; root.editing = root.editing } }
-              }
-              FormField {
-                visible: root.editing && root.editing.useCloud
-                label: "Model (optional)"
-                placeholder: "mxiang.camera.c301"
-                text: root.editing ? root.editing.model : ""
-                onEdited: function(t) { if (root.editing) { root.editing.model = t; root.editing = root.editing } }
-              }
+              // RTSP: URL first, snapshot optional
               FormField {
                 visible: root.editing && !root.editing.useCloud
                 label: "RTSP URL"
@@ -1473,26 +1496,35 @@ Panel {
     property string label: ""
     property string placeholder: ""
     property string text: ""
+    property real fixedWidth: -1
     signal edited(string value)
-    width: parent ? parent.width : 200
-    spacing: Style.space(4)
+    width: field.fixedWidth > 0 ? field.fixedWidth : (parent ? parent.width : 200)
+    spacing: Style.space(3)
     Text {
+      visible: field.label.length > 0
       textFormat: Text.PlainText; text: field.label
       color: root.dim; font.family: root.fontFamily
       font.pixelSize: Style.font.caption; font.bold: true
     }
     Rectangle {
       width: field.width
-      height: input.implicitHeight + Style.space(16)
+      height: input.implicitHeight + Style.space(14)
       radius: Style.cornerRadius
-      color: Qt.rgba(0, 0, 0, 0.25)
-      border.color: input.activeFocus ? root.accent : Qt.rgba(root.foreground.r, root.foreground.g, root.foreground.b, 0.15)
+      color: input.activeFocus
+        ? Qt.rgba(root.accent.r, root.accent.g, root.accent.b, 0.08)
+        : Qt.rgba(0, 0, 0, 0.2)
+      border.color: input.activeFocus ? root.accent
+        : Qt.rgba(root.foreground.r, root.foreground.g, root.foreground.b, 0.12)
       border.width: 1
+      Behavior on border.color { ColorAnimation { duration: Style.duration(120) } }
+      Behavior on color { ColorAnimation { duration: Style.duration(120) } }
       TextField {
         id: input
-        anchors.fill: parent; anchors.margins: Style.space(8)
+        anchors.fill: parent
+        anchors.leftMargin: Style.space(10); anchors.rightMargin: Style.space(10)
+        verticalAlignment: TextInput.AlignVCenter
         placeholderText: field.placeholder
-        placeholderTextColor: Qt.rgba(root.foreground.r, root.foreground.g, root.foreground.b, 0.4)
+        placeholderTextColor: Qt.rgba(root.foreground.r, root.foreground.g, root.foreground.b, 0.35)
         text: field.text
         color: root.foreground
         background: null
@@ -1502,27 +1534,53 @@ Panel {
     }
   }
 
-  // Toggle button (segmented)
-  component ToggleButton: Rectangle {
-    id: toggle
-    property string text: ""
-    property bool checked: false
-    signal toggled()
-    width: toggleText.implicitWidth + Style.space(18)
-    height: toggleText.implicitHeight + Style.space(10)
-    radius: Style.cornerRadius
-    color: checked ? Qt.rgba(root.accent.r, root.accent.g, root.accent.b, 0.2) : "transparent"
-    border.color: checked ? root.accent : Qt.rgba(root.foreground.r, root.foreground.g, root.foreground.b, 0.2)
+  // Segmented pill selector (source switcher in the add form)
+  component Segmented: Rectangle {
+    id: seg
+    property int index: 0
+    property var items: []
+    readonly property color onAccent: root.accent.hslLightness > 0.55
+      ? Qt.darker(root.accent, 3.2) : Qt.lighter(root.accent, 6)
+    signal activated(int index)
+    width: segRow.width + Style.space(6)
+    height: Style.space(30)
+    radius: height / 2
+    color: Qt.rgba(0, 0, 0, 0.22)
+    border.color: Qt.rgba(root.foreground.r, root.foreground.g, root.foreground.b, 0.12)
     border.width: 1
-    Text {
-      id: toggleText
-      anchors.centerIn: parent
-      textFormat: Text.PlainText; text: toggle.text
-      color: toggle.checked ? root.accent : root.dim
-      font.family: root.fontFamily; font.pixelSize: Style.font.bodySmall
-      font.bold: toggle.checked
+    Row {
+      id: segRow
+      anchors.verticalCenter: parent.verticalCenter
+      x: Style.space(3)
+      spacing: 0
+      Repeater {
+        model: seg.items
+        delegate: Rectangle {
+          id: item
+          required property var modelData
+          required property int index
+          width: itemLabel.implicitWidth + Style.space(22)
+          height: seg.height - Style.space(6)
+          radius: height / 2
+          color: item.index === seg.index
+            ? Qt.rgba(root.accent.r, root.accent.g, root.accent.b, 0.9) : "transparent"
+          Behavior on color { ColorAnimation { duration: Style.duration(140) } }
+          Text {
+            id: itemLabel
+            anchors.centerIn: parent
+            textFormat: Text.PlainText; text: item.modelData
+            color: item.index === seg.index ? seg.onAccent : root.dim
+            font.family: root.fontFamily; font.pixelSize: Style.font.bodySmall
+            font.bold: item.index === seg.index
+          }
+          MouseArea {
+            anchors.fill: parent
+            cursorShape: Qt.PointingHandCursor
+            onClicked: seg.activated(item.index)
+          }
+        }
+      }
     }
-    MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: toggle.toggled() }
   }
 
   // Camera row
