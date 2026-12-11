@@ -54,7 +54,7 @@ Panel {
   // motion/sound labels), and the event socket under $XDG_RUNTIME_DIR.
   property bool alertsEnabled: setting("alertsEnabled", false) === true
   property int alertPollSec: Math.max(5, setting("alertPollSec", 10))
-  property int alertThreshold: clampInt(setting("alertThreshold", 4), 1, 40)
+  property int alertThreshold: clampInt(setting("alertThreshold", 3), 1, 20)
   property int alertCooldownSec: Math.max(5, setting("alertCooldownSec", 120))
   property string frigateUrl: String(setting("frigateUrl", "")).replace(/\/+$/, "")
   property string soundMotion: String(setting("soundMotion",
@@ -68,6 +68,7 @@ Panel {
   property var alertFiredAt: ({})       // camera|kind -> timestamp ms
   property bool alertBusy: false
   property string alertPendingCam: ""
+  property int alertSampleStart: 0
   property int frigateMaxId: 0          // newest Frigate event id already handled
 
   // Debounced write-back for in-panel setting edits.
@@ -86,6 +87,20 @@ Panel {
     repeat: true
     running: root.settingsOpen
     onTriggered: root.updateDiag()
+  }
+
+  // Watchdog: if a sample never completes (fetch hang, canvas hiccup), resume
+  // the chain after 25s instead of jamming alertBusy forever.
+  Timer {
+    interval: 3000
+    repeat: true
+    running: root.alertsEnabled
+    onTriggered: {
+      if (root.alertBusy && Date.now() - root.alertSampleStart > 25000) {
+        console.warn("surv: motion sample timed out for", root.alertPendingCam)
+        root.alertNext()
+      }
+    }
   }
 
   // Runtime temp directory (private, mode 0700). Uses XDG_RUNTIME_DIR when set.
@@ -267,63 +282,49 @@ Panel {
     if (alertQueue.length === 0) { alertBusy = false; return }
     var name = alertQueue.shift()
     alertBusy = true
+    alertSampleStart = Date.now()
     alertPendingCam = name
-    alertFrame.source = go2rtcApiUrl + "/frame.jpeg?src="
-        + encodeURIComponent(name) + "&_=" + Date.now()
+    alertSizeProc.currentName = name
+    alertSizeProc.running = true
   }
 
-  function alertDiff() {
-    // Runs inside the Canvas paint: sample the freshly loaded frame and
-    // compare with the blended baseline for this camera.
-    var ctx = alertCanvas.getContext("2d")
-    if (!ctx || alertFrame.status !== Image.Ready || alertFrame.width <= 0) {
-      alertNext()
-      return
-    }
-    ctx.clearRect(0, 0, alertCanvas.width, alertCanvas.height)
-    ctx.drawImage(alertFrame, 0, 0, alertCanvas.width, alertCanvas.height)
-    var img
-    try { img = ctx.getImageData(0, 0, alertCanvas.width, alertCanvas.height) } catch (e) { alertNext(); return }
-    var cur = img.data
+  // Motion signal = change in the frame's compressed size. A static scene
+  // repeats within ~0.1% frame to frame (measured on live feeds); a person or
+  // object moving through the scene changes the JPEG entropy by several
+  // percent against a moving-average baseline. Fully Process/curl based: no
+  // pixel decoding, so nothing depends on Canvas/scene-graph behavior.
+  function handleFrameSize() {
     var name = alertPendingCam
-    var prev = alertBaseline[name]
+    var text = String(alertSizeProc.stdout.text)
+    var m = text.match(/SURVSIZE:(\d+)\s*$/)
+    if (!m) { alertNext(); return }
+    var size = parseInt(m[1], 10)
+    if (isNaN(size) || size <= 0) { alertNext(); return }
 
-    var total = 0, changed = 0, count = 0
-    var newBase = prev ? prev.slice() : new Array(cur.length)
-    for (var i = 0; i < cur.length; i += 4) {
-      var d = prev ? (Math.abs(cur[i] - newBase[i]) + Math.abs(cur[i+1] - newBase[i+1])
-          + Math.abs(cur[i+2] - newBase[i+2])) / 3 : 0
-      total += d
-      count++
-      // Blend baseline toward the current frame; slow lighting drift follows,
-      // sudden changes stay above it. Low factor keeps the memory of the
-      // empty scene long enough to catch people who move across it.
-      newBase[i]   = prev ? (newBase[i]   + (cur[i]   - newBase[i])   * 0.12) : cur[i]
-      newBase[i+1] = prev ? (newBase[i+1] + (cur[i+1] - newBase[i+1]) * 0.12) : cur[i+1]
-      newBase[i+2] = prev ? (newBase[i+2] + (cur[i+2] - newBase[i+2]) * 0.12) : cur[i+2]
-      if (d > 28) changed++
-    }
-    var pct = count > 0 ? changed / count * 100 : 0
+    var prev = alertBaseline[name]
+    var dev = 0
+    if (typeof prev === "number" && prev > 0)
+      dev = Math.abs(size - prev) / prev * 100
+
     var map = ({})
     for (var kk in alertBaseline) map[kk] = alertBaseline[kk]
-    map[name] = newBase
+    if (typeof prev === "number" && prev > 0)
+      map[name] = prev + (size - prev) * 0.12   // slow drift follows lighting
+    else
+      map[name] = size                          // seed on first sample
     alertBaseline = map
 
     var diag = ({})
     for (var dk in alertDiag) diag[dk] = alertDiag[dk]
-    diag[name] = { pct: Math.round(pct * 10) / 10, at: Date.now() }
+    diag[name] = { pct: Math.round(dev * 100) / 100, size: size, at: Date.now() }
     alertDiag = diag
 
-    if (prev && pct >= alertThreshold) {
+    if (typeof prev === "number" && dev >= alertThreshold) {
       triggerEvent(name, "motion")
-      // Snap the baseline to the new scene so it does not re-fire until it
-      // changes again.
-      var snapped = ({})
-      for (var k2 in alertBaseline) snapped[k2] = alertBaseline[k2]
-      var flat = []
-      for (var j = 0; j < cur.length; j += 4) { flat.push(cur[j], cur[j+1], cur[j+2], cur[j+3]) }
-      snapped[name] = flat
-      alertBaseline = snapped
+      map = ({})
+      for (var k2 in alertBaseline) map[k2] = alertBaseline[k2]
+      map[name] = size   // snap so one event = one alert
+      alertBaseline = map
     }
     alertNext()
   }
@@ -1215,26 +1216,27 @@ Panel {
     }
   }
 
-  // Hidden single-slot frame probe for the motion differ.
-  Image {
-    id: alertFrame
-    visible: false
-    cache: false
-    asynchronous: true
-    sourceSize.width: 160
-    onStatusChanged: {
-      if (!root.alertBusy) return
-      if (status === Image.Error) { root.alertNext(); return }
-      if (status === Image.Ready) alertCanvas.requestPaint()
+  // Motion differ: fetches each watched camera's frame and reads the byte
+  // count (appended by curl as a text sentinel; the JPEG body is discarded by
+  // the collector). No files written, no pixel decoding. The 20s timeout
+  // matters: go2rtc cold-starts an idle Xiaomi stream on the first frame
+  // request, which can take ~10s over the P2P handshake.
+  Process {
+    id: alertSizeProc
+    property string currentName: ""
+    command: {
+      if (currentName.length === 0) return ["true"]
+      // width=320 makes go2rtc re-encode the JPEG, so the byte size reflects
+      // image content (0.37% static noise floor) rather than H.264 keyframe
+      // boundaries (which swing 30-50% at full res and would false-trigger).
+      return ["curl", "-s", "-m", "20", "-o", "-", "-w", "\nSURVSIZE:%{size_download}\n",
+              go2rtcApiUrl + "/frame.jpeg?src=" + encodeURIComponent(currentName) + "&width=320"]
     }
-  }
-
-  Canvas {
-    id: alertCanvas
-    visible: false
-    width: 40
-    height: 30
-    onPaint: root.alertDiff()
+    stdout: StdioCollector { waitForEnd: true }
+    onExited: function(code) {
+      if (code === 0) handleFrameSize()
+      else alertNext()
+    }
   }
 
   Process {
@@ -2018,7 +2020,7 @@ Panel {
                   text: String(root.alertThreshold)
                   onEdited: function(t) {
                     var n = parseInt(t, 10)
-                    if (!isNaN(n)) { root.alertThreshold = Math.max(1, Math.min(40, n)); root.settingEdited() }
+                    if (!isNaN(n)) { root.alertThreshold = Math.max(1, Math.min(20, n)); root.settingEdited() }
                   }
                 }
                 FormField {

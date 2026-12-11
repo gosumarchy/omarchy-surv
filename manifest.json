@@ -22,7 +22,7 @@
       "cameras": [],
       "alertsEnabled": false,
       "alertPollSec": 10,
-      "alertThreshold": 4,
+      "alertThreshold": 3,
       "alertCooldownSec": 120,
       "frigateUrl": "",
       "soundMotion": "/usr/share/sounds/freedesktop/stereo/bell.oga",
@@ -57,11 +57,11 @@
       {
         "key": "alertThreshold",
         "type": "integer",
-        "label": "Motion sensitivity (% of frame changed)",
+        "label": "Motion sensitivity (% change in frame data)",
         "min": 1,
-        "max": 40,
+        "max": 20,
         "step": 1,
-        "defaultValue": 4
+        "defaultValue": 3
       },
       {
         "key": "alertCooldownSec",
