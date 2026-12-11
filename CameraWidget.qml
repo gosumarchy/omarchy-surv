@@ -54,7 +54,7 @@ Panel {
   // motion/sound labels), and the event socket under $XDG_RUNTIME_DIR.
   property bool alertsEnabled: setting("alertsEnabled", false) === true
   property int alertPollSec: Math.max(5, setting("alertPollSec", 10))
-  property int alertThreshold: clampInt(setting("alertThreshold", 6), 1, 40)
+  property int alertThreshold: clampInt(setting("alertThreshold", 4), 1, 40)
   property int alertCooldownSec: Math.max(5, setting("alertCooldownSec", 120))
   property string frigateUrl: String(setting("frigateUrl", "")).replace(/\/+$/, "")
   property string soundMotion: String(setting("soundMotion",
@@ -66,7 +66,6 @@ Panel {
   property bool settingsOpen: false
   property var alertBaseline: ({})      // camera -> sampled pixel array
   property var alertFiredAt: ({})       // camera|kind -> timestamp ms
-  property int alertCursor: 0
   property bool alertBusy: false
   property string alertPendingCam: ""
   property int frigateMaxId: 0          // newest Frigate event id already handled
@@ -79,6 +78,14 @@ Panel {
   }
   function settingEdited() {
     persistDebounce.restart()
+  }
+
+  // Keep the settings diagnostics line fresh while the view is open.
+  Timer {
+    interval: 1000
+    repeat: true
+    running: root.settingsOpen
+    onTriggered: root.updateDiag()
   }
 
   // Runtime temp directory (private, mode 0700). Uses XDG_RUNTIME_DIR when set.
@@ -189,6 +196,7 @@ Panel {
     for (var kk in alertFiredAt) fired[kk] = alertFiredAt[kk]
     fired[key] = now
     alertFiredAt = fired
+    alertLastEvent = Qt.formatDateTime(new Date(now), "HH:mm") + " · " + k + " · " + name
 
     // Distinct sound per event kind, via PipeWire.
     var file = (k === "person") ? soundPerson : soundMotion
@@ -215,19 +223,53 @@ Panel {
     persist()
   }
 
-  // Motion-differ round-robin: one frame per tick, downscaled and sampled.
+  // Motion-differ: sample every watched camera each tick, chained so one
+  // decode runs at a time. Round-robin missed transient events (a person
+  // crossing between samples of a single camera); full coverage per tick
+  // keeps the window between observations at ~alertPollSec.
+  property var alertQueue: []
+  property var alertDiag: ({})         // camera -> { pct, at }
+  property string alertLastEvent: ""
+  property string diagText: ""
+
+  function updateDiag() {
+    var now = Date.now()
+    var parts = []
+    var watched = cameras.filter(function(c) { return c.alerts === true })
+    for (var i = 0; i < watched.length; i++) {
+      var n = String(watched[i].name || "")
+      var d = alertDiag[n]
+      if (d && d.at)
+        parts.push(n + " " + Commons.I18n.formatNumber(d.pct, 1) + "% "
+            + Math.round((now - d.at) / 1000) + "s")
+      else
+        parts.push(n + " —")
+    }
+    var head = alertsEnabled
+        ? (go2rtcRunning ? "differ active • " : "go2rtc down • ")
+        : "alerts off"
+    diagText = head + parts.join("  ·  ")
+        + (alertLastEvent.length > 0 ? "  •  last: " + alertLastEvent : "")
+  }
+
   function alertTick() {
     if (!alertsEnabled || !go2rtcRunning) return
     var watched = cameras.filter(function(c) { return c.alerts === true })
     if (watched.length === 0) return
     if (alertBusy) return
-    var cam = watched[alertCursor % watched.length]
-    alertCursor++
-    if (!cam || !cam.name) return
+    alertQueue = []
+    for (var i = 0; i < watched.length; i++)
+      if (watched[i].name) alertQueue.push(String(watched[i].name))
+    alertNext()
+  }
+
+  function alertNext() {
+    if (alertQueue.length === 0) { alertBusy = false; return }
+    var name = alertQueue.shift()
     alertBusy = true
-    alertPendingCam = cam.name
+    alertPendingCam = name
     alertFrame.source = go2rtcApiUrl + "/frame.jpeg?src="
-        + encodeURIComponent(cam.name) + "&_=" + Date.now()
+        + encodeURIComponent(name) + "&_=" + Date.now()
   }
 
   function alertDiff() {
@@ -235,13 +277,13 @@ Panel {
     // compare with the blended baseline for this camera.
     var ctx = alertCanvas.getContext("2d")
     if (!ctx || alertFrame.status !== Image.Ready || alertFrame.width <= 0) {
-      alertBusy = false
+      alertNext()
       return
     }
     ctx.clearRect(0, 0, alertCanvas.width, alertCanvas.height)
     ctx.drawImage(alertFrame, 0, 0, alertCanvas.width, alertCanvas.height)
     var img
-    try { img = ctx.getImageData(0, 0, alertCanvas.width, alertCanvas.height) } catch (e) { alertBusy = false; return }
+    try { img = ctx.getImageData(0, 0, alertCanvas.width, alertCanvas.height) } catch (e) { alertNext(); return }
     var cur = img.data
     var name = alertPendingCam
     var prev = alertBaseline[name]
@@ -254,10 +296,11 @@ Panel {
       total += d
       count++
       // Blend baseline toward the current frame; slow lighting drift follows,
-      // sudden changes stay above it.
-      newBase[i]   = prev ? (newBase[i]   + (cur[i]   - newBase[i])   * 0.25) : cur[i]
-      newBase[i+1] = prev ? (newBase[i+1] + (cur[i+1] - newBase[i+1]) * 0.25) : cur[i+1]
-      newBase[i+2] = prev ? (newBase[i+2] + (cur[i+2] - newBase[i+2]) * 0.25) : cur[i+2]
+      // sudden changes stay above it. Low factor keeps the memory of the
+      // empty scene long enough to catch people who move across it.
+      newBase[i]   = prev ? (newBase[i]   + (cur[i]   - newBase[i])   * 0.12) : cur[i]
+      newBase[i+1] = prev ? (newBase[i+1] + (cur[i+1] - newBase[i+1]) * 0.12) : cur[i+1]
+      newBase[i+2] = prev ? (newBase[i+2] + (cur[i+2] - newBase[i+2]) * 0.12) : cur[i+2]
       if (d > 28) changed++
     }
     var pct = count > 0 ? changed / count * 100 : 0
@@ -266,8 +309,12 @@ Panel {
     map[name] = newBase
     alertBaseline = map
 
-    if (!prev && pct < alertThreshold) { alertBusy = false; return }  // first frame: seed only
-    if (pct >= alertThreshold) {
+    var diag = ({})
+    for (var dk in alertDiag) diag[dk] = alertDiag[dk]
+    diag[name] = { pct: Math.round(pct * 10) / 10, at: Date.now() }
+    alertDiag = diag
+
+    if (prev && pct >= alertThreshold) {
       triggerEvent(name, "motion")
       // Snap the baseline to the new scene so it does not re-fire until it
       // changes again.
@@ -278,7 +325,7 @@ Panel {
       snapped[name] = flat
       alertBaseline = snapped
     }
-    alertBusy = false
+    alertNext()
   }
 
   function refreshAll() { checkMicamStatus(); checkGo2rtcStatus() }
@@ -1177,7 +1224,7 @@ Panel {
     sourceSize.width: 160
     onStatusChanged: {
       if (!root.alertBusy) return
-      if (status === Image.Error) { root.alertBusy = false; return }
+      if (status === Image.Error) { root.alertNext(); return }
       if (status === Image.Ready) alertCanvas.requestPaint()
     }
   }
@@ -2002,6 +2049,19 @@ Panel {
                 text: root.alertsNotify ? strings.t("settings.notifyOn") : strings.t("settings.notifyOff")
                 foreground: root.alertsNotify ? root.foreground : root.dim
                 onClicked: { root.alertsNotify = !root.alertsNotify; root.persist() }
+              }
+
+              // Diagnostics line: proves the differ is sampling and shows how
+              // much change each camera last saw (kept English per Omarchy
+              // convention for diagnostic output).
+              Text {
+                width: parent.width
+                textFormat: Text.PlainText
+                text: strings.t("settings.diagnostics") + ": " + root.diagText
+                color: Qt.alpha(root.dim, 0.85)
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.caption; wrapMode: Text.WordWrap
+                Component.onCompleted: root.updateDiag()
               }
             }
           }

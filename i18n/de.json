@@ -75,5 +75,6 @@
   "settings.frigate": "Frigate-URL (optional)",
   "settings.notifyOn": "Mitteilungen: an",
   "settings.notifyOff": "Mitteilungen: aus",
-  "panel.settings": "Einstellungen"
+  "panel.settings": "Einstellungen",
+  "settings.diagnostics": "Diagnose"
 }

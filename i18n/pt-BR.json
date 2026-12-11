@@ -75,5 +75,6 @@
   "settings.frigate": "URL do Frigate (opcional)",
   "settings.notifyOn": "Notificações: ativadas",
   "settings.notifyOff": "Notificações: desativadas",
-  "panel.settings": "Configurações"
+  "panel.settings": "Configurações",
+  "settings.diagnostics": "Diagnóstico"
 }
