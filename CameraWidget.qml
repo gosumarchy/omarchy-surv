@@ -6,8 +6,11 @@
 //
 // Security notes:
 //  * Credentials are written via stdin (never appear in `ps`)
-//  * Temp files live under $XDG_RUNTIME_DIR (mode 0700) when available
-//  * Only 127.0.0.1 go2rtc endpoints and account.xiaomi.com are contacted
+//  * QR sign-in downloads nothing to disk: the QR image is an Image{} network
+//    source, and the session-token header is read from `curl -D -` stdout.
+//  * Outbound follow-up URLs (QR image / poll / redirect) are allowlisted to
+//    https *.xiaomi.com, so a hostile response can't pivot the plugin.
+//  * Only 127.0.0.1 go2rtc endpoints and account.xiaomi.com are contacted.
 
 import QtQuick
 import QtQuick.Controls
