@@ -346,26 +346,40 @@ Panel {
   }
   function cancelQrLogin() {
     qrWaiting = false; qrStatus = ""
+    qrImageUrl = ""
     if (qrPollProc.running) qrPollProc.running = false
     if (qrLocationProc.running) qrLocationProc.running = false
-    qrCleanupProc.running = true
+  }
+  // The login endpoints hand back follow-up URLs (QR image, long-poll,
+  // redirect target). Never let a response redirect the plugin off the
+  // Xiaomi domain — a bad payload must not become an arbitrary request.
+  function xiaomiUrlAllowed(u) {
+    var s = String(u || "")
+    if (s.indexOf("https://") !== 0) return false
+    var rest = s.substring(8)
+    var host = rest.split("/")[0].split("@").pop().split(":")[0].toLowerCase()
+    return host === "xiaomi.com" || host.endsWith(".xiaomi.com")
   }
   function onQrUrlsReceived(data) {
-    if (!data.qr || !data.lp) {
+    if (!data.qr || !data.lp || !xiaomiUrlAllowed(data.qr) || !xiaomiUrlAllowed(data.lp)) {
       qrWaiting = false; qrStatus = ""
       micamError = "QR service refused."
       return
     }
+    // The QR image loads natively through Qt's network stack (Image below),
+    // so there is no download step: start polling right away.
     qrImageUrl = data.qr
     qrPollUrl = data.lp
-    qrStatus = "Loading QR image…"
-    qrImageDownload.running = true
-  }
-  function onQrImageLoaded(ok) {
-    if (!ok) { qrWaiting = false; qrStatus = ""; micamError = "Could not download QR image."; return }
     qrStatus = "Scan with your phone…"
     qrPollAttempt = 0
     qrPollProc.running = true
+  }
+  function onQrImageFailed() {
+    if (!root.qrWaiting) return
+    root.qrWaiting = false; root.qrStatus = ""
+    root.qrImageUrl = ""
+    if (qrPollProc.running) qrPollProc.running = false
+    root.micamError = "Could not load QR image."
   }
   function onQrPollResult(httpCode, body) {
     if (!qrWaiting) return
@@ -373,6 +387,11 @@ Panel {
       try {
         var data = JSON.parse(body)
         if (data.ssecurity && data.userId && data.passToken && data.location) {
+          if (!xiaomiUrlAllowed(data.location)) {
+            qrWaiting = false; qrStatus = ""
+            micamError = "QR service refused."
+            return
+          }
           qrStatus = "Fetching session token…"
           qrLocationProc.currentUserId = String(data.userId)
           qrLocationProc.currentPassToken = data.passToken
@@ -386,8 +405,8 @@ Panel {
     qrPollAttempt++
     if (qrPollAttempt > 30) {
       qrWaiting = false; qrStatus = ""
+      qrImageUrl = ""
       micamError = "QR expired. Try again."
-      qrCleanupProc.running = true
       return
     }
     qrPollProc.running = true
@@ -399,6 +418,7 @@ Panel {
       return
     }
     qrWaiting = false
+    qrImageUrl = ""
     qrStatus = "Saving credentials…"
     micamUserId = String(userId)
     var deviceId = qrDeviceId()
@@ -436,7 +456,6 @@ Panel {
     } else {
       micamError = "Failed to write credentials file."
     }
-    qrCleanupProc.running = true
   }
 
   // === DISCOVERY ===
@@ -814,7 +833,7 @@ Panel {
     property string currentDid: ""
     property string currentStreamName: ""
     property int currentAttempt: 0
-    command: ["curl", "-s", "-o", "/dev/null", "--max-time", "2",
+    command: ["curl", "-s", "--max-time", "2", "-r", "0-0",
               "http://127.0.0.1:" + portForDid(currentDid) + "/cam.ts"]
     onExited: function(code) {
       // 0 (finished) or 28 (timeout while reading body) both mean HTTP server is live
@@ -876,12 +895,6 @@ Panel {
   }
 
   Process {
-    id: qrImageDownload
-    command: ["curl", "-s", "-m", "10", "-o", root.runtimeDir + "/qr.png", qrImageUrl]
-    onExited: function(code) { onQrImageLoaded(code === 0) }
-  }
-
-  Process {
     id: qrPollProc
     command: ["curl", "-s", "-w", "\\nHTTP:%{http_code}", "-m", "15", qrPollUrl]
     stdout: StdioCollector { waitForEnd: true }
@@ -901,30 +914,19 @@ Panel {
     property string currentPassToken: ""
     property string currentSsecurity: ""
     property string currentLocation: ""
-    command: ["curl", "-s", "-D", root.runtimeDir + "/qr.headers.txt",
-              "-m", "10", "-o", "/dev/null", currentLocation]
-    stdout: StdioCollector { waitForEnd: true }
-    onExited: function(code) {
-      readHeadersProc.currentUserId = currentUserId
-      readHeadersProc.currentSsecurity = currentSsecurity
-      readHeadersProc.currentPassToken = currentPassToken
-      readHeadersProc.running = true
-    }
-  }
-
-  Process {
-    id: readHeadersProc
-    property string currentUserId: ""
-    property string currentSsecurity: ""
-    property string currentPassToken: ""
-    command: ["cat", root.runtimeDir + "/qr.headers.txt"]
+    // Dump the response headers to stdout (-D -) — both headers and the small
+    // redirect body land on stdout, which the collector reads. No temp file,
+    // no -o path, and the target is already restricted to Xiaomi origins.
+    command: ["curl", "-s", "-D", "-", "-m", "10", currentLocation]
     stdout: StdioCollector { waitForEnd: true }
     onExited: function() {
       var text = String(stdout.text)
-      var lines = text.split("\n")
       var serviceToken = ""
+      var lines = text.split("\n")
       for (var i = 0; i < lines.length; i++) {
-        var m = lines[i].match(/[Ss]ervice[Tt]oken=([^;\s]+)/)
+        // Only scan the header block (before the first blank line).
+        if (lines[i].trim() === "") break
+        var m = lines[i].match(/[Ss]ervice[Tt]oken=([^;\s\r]+)/)
         if (m) { serviceToken = m[1]; break }
       }
       onQrCredentialsReady(currentUserId, currentSsecurity, currentPassToken, serviceToken)
@@ -953,11 +955,8 @@ Panel {
     }
   }
 
-  Process {
-    id: qrCleanupProc
-    command: ["bash", "-c",
-              "rm -f \"" + root.runtimeDir + "/qr.png\" \"" + root.runtimeDir + "/qr.headers.txt\" 2>/dev/null; true"]
-  }
+  // (QR temp-file cleanup removed: the QR image now loads natively and headers
+  // are parsed from stderr, so nothing is written to disk.)
 
   // === UI ===
   BarIconButton {
@@ -1102,8 +1101,10 @@ Panel {
                 Image {
                   anchors.fill: parent; anchors.margins: Style.space(8)
                   fillMode: Image.PreserveAspectFit
-                  source: root.qrWaiting ? ("file://" + root.runtimeDir + "/qr.png") : ""
+                  source: root.qrWaiting && root.qrImageUrl.length > 0 ? root.qrImageUrl : ""
                   cache: false
+                  asynchronous: true
+                  onStatusChanged: if (status === Image.Error) root.onQrImageFailed()
                 }
               }
               Row {
