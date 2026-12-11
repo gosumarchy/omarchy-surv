@@ -123,9 +123,11 @@ through whichever path it exposes:
 ## Alerts (motion / person sounds)
 
 Opt-in via the bell button in the panel footer (or Setup > Bar > Surv), then
-per-camera with the bell on each row or in the Add form. Each event kind has
-its **own sound** (default: freedesktop `bell.oga` for motion, `dialog-warning.oga`
-for person — both overridable in settings) plus an optional desktop notification.
+per-camera with the bell on each row or in the Add form. The header **gear**
+opens an in-panel *Alerts & Sounds* view for sound paths (with preview), poll
+interval, sensitivity, cooldown, notifications and the Frigate URL — no need
+to leave the panel. Each event kind has its **own sound** (default:
+freedesktop `bell.oga` for motion, `dialog-warning.oga` for person).
 
 Three ways events reach Surv:
 
