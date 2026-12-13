@@ -1229,7 +1229,11 @@ Panel {
       // width=320 makes go2rtc re-encode the JPEG, so the byte size reflects
       // image content (0.37% static noise floor) rather than H.264 keyframe
       // boundaries (which swing 30-50% at full res and would false-trigger).
-      return ["curl", "-s", "-m", "20", "-o", "-", "-w", "\nSURVSIZE:%{size_download}\n",
+      // The image body is discarded to the OS sink; only the small -w count
+      // reaches the collector, so shell memory is bounded regardless of the
+      // response size. --max-filesize caps the network read; -m caps time.
+      return ["curl", "-s", "-m", "20", "--max-filesize", "1048576",
+              "-o", "/dev/null", "-w", "SURVSIZE:%{size_download}\n",
               go2rtcApiUrl + "/frame.jpeg?src=" + encodeURIComponent(currentName) + "&width=320"]
     }
     stdout: StdioCollector { waitForEnd: true }
@@ -1241,7 +1245,10 @@ Panel {
 
   Process {
     id: frigatePollProc
-    command: ["curl", "-s", "-m", "8",
+    // --max-filesize aborts curl while receiving if Content-Length exceeds
+    // the cap (Frigate sets it on its JSON responses); the post-buffer length
+    // check remains as a second guard. -m bounds duration.
+    command: ["curl", "-s", "-m", "8", "--max-filesize", "262144",
               root.frigateUrl + "/api/events?limit=6&include_thumbnails=0"]
     stdout: StdioCollector { waitForEnd: true }
     onExited: function(exitCode) {
