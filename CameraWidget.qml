@@ -68,7 +68,10 @@ Panel {
   property var alertFiredAt: ({})       // camera|kind -> timestamp ms
   property bool alertBusy: false
   property string alertPendingCam: ""
-  property int alertSampleStart: 0
+  // 'real', not 'int': Date.now() exceeds 2^31 in 2026, and an int property
+  // truncated the stamp so the watchdog's staleness test was always true —
+  // it killed in-flight samples on its next 3s tick, starving the differ.
+  property real alertSampleStart: 0
   // Bumped per launch. Echoed back in curl's sentinel (SURVGEN) so a late
   // exit from a watchdog-abandoned run is identifiable as stale: its bytes
   // describe a different camera than alertPendingCam now names, and diffing
