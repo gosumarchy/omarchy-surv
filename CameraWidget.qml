@@ -69,6 +69,11 @@ Panel {
   property bool alertBusy: false
   property string alertPendingCam: ""
   property int alertSampleStart: 0
+  // Bumped per launch. Echoed back in curl's sentinel (SURVGEN) so a late
+  // exit from a watchdog-abandoned run is identifiable as stale: its bytes
+  // describe a different camera than alertPendingCam now names, and diffing
+  // them fired notifications under the wrong camera label.
+  property int alertGen: 0
   property int frigateMaxId: 0          // newest Frigate event id already handled
 
   // Debounced write-back for in-panel setting edits.
@@ -90,7 +95,11 @@ Panel {
   }
 
   // Watchdog: if a sample never completes (fetch hang, canvas hiccup), resume
-  // the chain after 25s instead of jamming alertBusy forever.
+  // the chain after 25s instead of jamming alertBusy forever. Kills the
+  // stalled curl rather than just advancing the queue: a live-but-orphaned
+  // process exiting later used to re-enter handleFrameSize under the new
+  // camera's name. Its killed exit carries the current SURVGEN and resumes
+  // the chain through onExited; a stale one (gen moved on) is dropped there.
   Timer {
     interval: 3000
     repeat: true
@@ -98,7 +107,10 @@ Panel {
     onTriggered: {
       if (root.alertBusy && Date.now() - root.alertSampleStart > 25000) {
         console.warn("surv: motion sample timed out for", root.alertPendingCam)
-        root.alertNext()
+        if (root.alertSizeProc.running)
+          root.alertSizeProc.running = false
+        else
+          root.alertNext()
       }
     }
   }
@@ -284,6 +296,7 @@ Panel {
     alertBusy = true
     alertSampleStart = Date.now()
     alertPendingCam = name
+    alertGen += 1
     alertSizeProc.currentName = name
     alertSizeProc.running = true
   }
@@ -301,7 +314,7 @@ Panel {
     // samples, not frames — counting their byte size as a 100% delta fired
     // phantom motion alerts. Require a real 200 response of plausible JPEG
     // size, and skip the sample otherwise (baseline untouched).
-    var m = text.match(/SURVSIZE:(\d+) HTTP:(\d+)\s*$/)
+    var m = text.match(/SURVGEN:\d+ SURVSIZE:(\d+) HTTP:(\d+)\s*$/)
     if (!m) { alertNext(); return }
     var size = parseInt(m[1], 10)
     var status = parseInt(m[2], 10)
@@ -1239,12 +1252,19 @@ Panel {
       // reaches the collector, so shell memory is bounded regardless of the
       // response size. --max-filesize caps the network read; -m caps time.
       return ["curl", "-s", "-m", "20", "--max-filesize", "1048576",
-              "-o", "/dev/null", "-w", "SURVSIZE:%{size_download} HTTP:%{http_code}\n",
+              "-o", "/dev/null",
+              "-w", "SURVGEN:" + root.alertGen + " SURVSIZE:%{size_download} HTTP:%{http_code}\n",
               go2rtcApiUrl + "/frame.jpeg?src=" + encodeURIComponent(currentName) + "&width=320"]
     }
     stdout: StdioCollector { waitForEnd: true }
-    onExited: function(code) {
-      if (code === 0) handleFrameSize()
+    onExited: function(code, killed) {
+      // Drop exits from runs the watchdog abandoned: their SURVGEN predates
+      // the live sample, so their bytes belong to another camera's fetch and
+      // attributing them notified the wrong label. A killed run the watchdog
+      // stopped before advancing still matches, and resumes the chain.
+      var m = String(stdout.text).match(/SURVGEN:(\d+) /)
+      if (!m || parseInt(m[1], 10) !== root.alertGen) return
+      if (code === 0 && !killed) handleFrameSize()
       else alertNext()
     }
   }
