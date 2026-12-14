@@ -107,8 +107,8 @@ Panel {
     onTriggered: {
       if (root.alertBusy && Date.now() - root.alertSampleStart > 25000) {
         console.warn("surv: motion sample timed out for", root.alertPendingCam)
-        if (root.alertSizeProc.running)
-          root.alertSizeProc.running = false
+        if (alertSizeProc.running)
+          alertSizeProc.running = false
         else
           root.alertNext()
       }
