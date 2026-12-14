@@ -296,10 +296,16 @@ Panel {
   function handleFrameSize() {
     var name = alertPendingCam
     var text = String(alertSizeProc.stdout.text)
-    var m = text.match(/SURVSIZE:(\d+)\s*$/)
+    // curl exits 0 even on HTTP errors: go2rtc answers idle-stream requests
+    // with a tiny text body ("stream not found", 404). Those are failed
+    // samples, not frames — counting their byte size as a 100% delta fired
+    // phantom motion alerts. Require a real 200 response of plausible JPEG
+    // size, and skip the sample otherwise (baseline untouched).
+    var m = text.match(/SURVSIZE:(\d+) HTTP:(\d+)\s*$/)
     if (!m) { alertNext(); return }
     var size = parseInt(m[1], 10)
-    if (isNaN(size) || size <= 0) { alertNext(); return }
+    var status = parseInt(m[2], 10)
+    if (isNaN(size) || size < 1024 || status !== 200) { alertNext(); return }
 
     var prev = alertBaseline[name]
     var dev = 0
@@ -1233,7 +1239,7 @@ Panel {
       // reaches the collector, so shell memory is bounded regardless of the
       // response size. --max-filesize caps the network read; -m caps time.
       return ["curl", "-s", "-m", "20", "--max-filesize", "1048576",
-              "-o", "/dev/null", "-w", "SURVSIZE:%{size_download}\n",
+              "-o", "/dev/null", "-w", "SURVSIZE:%{size_download} HTTP:%{http_code}\n",
               go2rtcApiUrl + "/frame.jpeg?src=" + encodeURIComponent(currentName) + "&width=320"]
     }
     stdout: StdioCollector { waitForEnd: true }
