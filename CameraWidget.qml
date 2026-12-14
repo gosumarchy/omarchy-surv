@@ -322,7 +322,6 @@ Panel {
       console.log("surv: dropped bad sample for", name, "size", size, "status", status)
       alertNext(); return
     }
-    console.log("surv: sample", name, "size", size, "gen", String(text).match(/SURVGEN:(\d+)/)[1])
 
     var prev = alertBaseline[name]
     var dev = 0
