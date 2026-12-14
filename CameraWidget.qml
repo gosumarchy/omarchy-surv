@@ -5,12 +5,16 @@
 // - Full camera management: add / edit / delete / reorder
 //
 // Security notes:
-//  * Credentials are written via stdin (never appear in `ps`)
+//  * Credentials are written via stdin (never appear in `ps`) and stored in
+//    ~/.micam/credentials.json with 0700/0600 modes.
 //  * QR sign-in downloads nothing to disk: the QR image is an Image{} network
 //    source, and the session-token header is read from `curl -D -` stdout.
 //  * Outbound follow-up URLs (QR image / poll / redirect) are allowlisted to
 //    https *.xiaomi.com, so a hostile response can't pivot the plugin.
-//  * Only 127.0.0.1 go2rtc endpoints and account.xiaomi.com are contacted.
+//  * Only 127.0.0.1 go2rtc endpoints and account.xiaomi.com are contacted;
+//    every curl uses a byte cap and a time cap.
+//  * The local event socket fires alerts only for configured cameras with
+//    per-camera alerts enabled, and names are sanitized before display.
 
 import QtQuick
 import QtQuick.Controls
@@ -56,7 +60,13 @@ Panel {
   property int alertPollSec: Math.max(5, setting("alertPollSec", 10))
   property int alertThreshold: clampInt(setting("alertThreshold", 3), 1, 20)
   property int alertCooldownSec: Math.max(5, setting("alertCooldownSec", 120))
-  property string frigateUrl: String(setting("frigateUrl", "")).replace(/\/+$/, "")
+  property string frigateUrl: validFrigateUrl(setting("frigateUrl", ""))
+  function validFrigateUrl(v) {
+    // Only http(s) origins are probed; a malformed setting must not become
+    // an arbitrary request target (file://, gopher://, …).
+    var s = String(v || "").trim().replace(/\/+$/, "")
+    return /^https?:\/\/[^\s]+$/.test(s) ? s : ""
+  }
   property string soundMotion: String(setting("soundMotion",
     "/usr/share/sounds/freedesktop/stereo/bell.oga"))
   property string soundPerson: String(setting("soundPerson",
@@ -64,7 +74,7 @@ Panel {
   property bool alertsNotify: setting("alertsNotify", true) === true
 
   property bool settingsOpen: false
-  property var alertBaseline: ({})      // camera -> sampled pixel array
+  property var alertBaseline: ({})      // camera -> moving-average frame byte size
   property var alertFiredAt: ({})       // camera|kind -> timestamp ms
   property bool alertBusy: false
   property string alertPendingCam: ""
@@ -118,9 +128,6 @@ Panel {
     }
   }
 
-  // Runtime temp directory (private, mode 0700). Uses XDG_RUNTIME_DIR when set.
-  readonly property string runtimeDir: (Quickshell.env("XDG_RUNTIME_DIR") || (Quickshell.env("HOME") + "/.cache")) + "/omarchy-cameras"
-
   // === STATE ===
   property var cameras: setting("cameras", [])
 
@@ -172,8 +179,7 @@ Panel {
 
   // Kick off status checks once at plugin load.
   Component.onCompleted: {
-    mkdirCacheProc.currentDir = root.runtimeDir
-    mkdirCacheProc.running = true
+    deviceIdProc.running = true
     Qt.callLater(function() { root.checkMicamStatus(); root.checkGo2rtcStatus() })
   }
 
@@ -254,9 +260,9 @@ Panel {
   }
 
   // Motion-differ: sample every watched camera each tick, chained so one
-  // decode runs at a time. Round-robin missed transient events (a person
-  // crossing between samples of a single camera); full coverage per tick
-  // keeps the window between observations at ~alertPollSec.
+  // frame fetch runs at a time. Round-robin missed transient events (a
+  // person crossing between samples of a single camera); full coverage per
+  // tick keeps the window between observations at ~alertPollSec.
   property var alertQueue: []
   property var alertDiag: ({})         // camera -> { pct, at }
   property string alertLastEvent: ""
@@ -398,12 +404,6 @@ Panel {
                               "--rtsp-transport=tcp", "--force-window=yes", "--idle=no", url])
   }
 
-  function openSettings() {
-    // Persist to shell.json; the file to edit lives in ~/.config/omarchy/shell.json.
-    Quickshell.execDetached(["omarchy-launch-tui", "--app-id=TUI.float", "nvim",
-                              Quickshell.env("HOME") + "/.config/omarchy/shell.json"])
-  }
-
   function refreshSnapshots() {
     go2rtcError = ""
     cameras = cameras.slice()
@@ -432,7 +432,10 @@ Panel {
     return !!(st && st.active)
   }
   function startMicamService(did, streamName) {
-    if (!did) return
+    // DIDs are cloud device numbers; relay services are instantiated per
+    // DID (micam@<did>), so anything else is rejected before it reaches
+    // systemctl or the local port derivation.
+    if (!/^\d+$/.test(String(did))) return
     if (streamName) setState(streamName, "probing", "Starting cloud relay…")
     micamStartProc.currentDid = did
     micamStartProc.currentStreamName = streamName
@@ -508,7 +511,7 @@ Panel {
     var name = String(editing.name || "").trim()
     if (!name) return false
     var provider = editing.provider || (editing.useCloud ? "cloud" : "rtsp")
-    if (provider === "cloud") return String(editing.did || "").trim().length > 0
+    if (provider === "cloud") return /^\d+$/.test(String(editing.did || "").trim())
     if (provider === "source") return String(editing.source || "").trim().length > 0
     return String(editing.url || "").trim().length > 0
   }
@@ -531,7 +534,7 @@ Panel {
     var camModel = ""
     var camSource = ""
     if (provider === "cloud") {
-      if (!did) return
+      if (!/^\d+$/.test(did)) return
       src = "xiaomi://x?did=" + did + (model ? "&model=" + model : "")
       camDid = did
       camModel = model
@@ -705,12 +708,25 @@ Panel {
     writeCredsProc.running = true
   }
 
+  // Session device id comes from /dev/urandom (read once at plugin load) so
+  // it is CSPRNG-backed; Math.random is a fallback only if the read failed.
+  property string _deviceIdHex: ""
   property string _deviceIdCache: ""
+  Process {
+    id: deviceIdProc
+    command: ["bash", "-c", "od -An -tx1 -N16 /dev/urandom | tr -d ' \\n'"]
+    stdout: StdioCollector { waitForEnd: true }
+    onExited: function(code) {
+      if (code === 0) root._deviceIdHex = String(stdout.text).trim().toLowerCase()
+    }
+  }
   function qrDeviceId() {
     if (_deviceIdCache) return _deviceIdCache
     var chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
     var s = ""
-    for (var i = 0; i < 16; i++) s += chars[Math.floor(Math.random() * chars.length)]
+    for (var i = 0; i + 1 < _deviceIdHex.length && s.length < 16; i += 2)
+      s += chars.charAt(parseInt(_deviceIdHex.substr(i, 2), 16) % chars.length)
+    for (var j = s.length; j < 16; j++) s += chars.charAt(Math.floor(Math.random() * chars.length))
     _deviceIdCache = s
     return s
   }
@@ -889,12 +905,6 @@ Panel {
 
   // === PROCESSES ===
   Process {
-    id: mkdirCacheProc
-    property string currentDir: ""
-    command: ["bash", "-c", "mkdir -p \"" + currentDir + "\" && chmod 700 \"" + currentDir + "\""]
-  }
-
-  Process {
     id: go2rtcStatusProc
     command: ["systemctl", "--user", "is-active", go2rtcServiceName]
     stdout: StdioCollector { waitForEnd: true }
@@ -909,7 +919,7 @@ Panel {
 
   Process {
     id: go2rtcStreamsProc
-    command: ["curl", "-s", "-m", "5", go2rtcApiUrl + "/streams"]
+    command: ["curl", "-s", "-m", "5", "--max-filesize", "262144", go2rtcApiUrl + "/streams"]
     stdout: StdioCollector { waitForEnd: true }
     onExited: function(exitCode) {
       if (exitCode !== 0) { go2rtcError = "go2rtc API unavailable"; go2rtcRunning = false; return }
@@ -937,7 +947,7 @@ Panel {
 
   Process {
     id: listAccountsProc
-    command: ["curl", "-s", "-m", "10", go2rtcApiUrl + "/xiaomi"]
+    command: ["curl", "-s", "-m", "10", "--max-filesize", "262144", go2rtcApiUrl + "/xiaomi"]
     stdout: StdioCollector { waitForEnd: true }
     onExited: function(exitCode) {
       if (exitCode === 0) {
@@ -951,7 +961,7 @@ Panel {
     id: listDevicesProc
     property string currentUserId: ""
     property string currentRegion: ""
-    command: ["curl", "-s", "-m", "15",
+    command: ["curl", "-s", "-m", "15", "--max-filesize", "524288",
               go2rtcApiUrl + "/xiaomi?id=" + encodeURIComponent(currentUserId) + "&region=" + currentRegion]
     stdout: StdioCollector { waitForEnd: true }
     onExited: function(exitCode) {
@@ -994,7 +1004,7 @@ Panel {
     property string currentStreamId: ""
     property string currentDid: ""
     property string currentName: ""
-    command: ["curl", "-s", "-m", "15",
+    command: ["curl", "-s", "-m", "15", "--max-filesize", "262144",
               go2rtcApiUrl + "/streams?src=" + encodeURIComponent(currentStreamId) + "&video=all&audio=all"]
     stdout: StdioCollector { waitForEnd: true }
     onExited: function(exitCode) {
@@ -1148,7 +1158,7 @@ Panel {
     command: {
       var dc = String(Date.now())
       var u = "https://account.xiaomi.com/longPolling/loginUrl?_qrsize=480&qs=%3Fsid%3Dxiaomiio%26_json%3Dtrue&callback=https%3A%2F%2Fsts.api.io.mi.com%2Fsts&_hasLogo=false&sid=xiaomiio&serviceParam=&_locale=en_GB&_dc=" + dc
-      return ["curl", "-s", "-m", "10", u]
+      return ["curl", "-s", "-m", "10", "--max-filesize", "65536", u]
     }
     stdout: StdioCollector { waitForEnd: true }
     onExited: function(exitCode) {
@@ -1165,7 +1175,7 @@ Panel {
 
   Process {
     id: qrPollProc
-    command: ["curl", "-s", "-w", "\\nHTTP:%{http_code}", "-m", "15", qrPollUrl]
+    command: ["curl", "-s", "-w", "\\nHTTP:%{http_code}", "-m", "15", "--max-filesize", "65536", qrPollUrl]
     stdout: StdioCollector { waitForEnd: true }
     onExited: function() {
       var text = String(stdout.text)
@@ -1186,7 +1196,7 @@ Panel {
     // Dump the response headers to stdout (-D -) — both headers and the small
     // redirect body land on stdout, which the collector reads. No temp file,
     // no -o path, and the target is already restricted to Xiaomi origins.
-    command: ["curl", "-s", "-D", "-", "-m", "10", currentLocation]
+    command: ["curl", "-s", "-D", "-", "-m", "10", "--max-filesize", "65536", currentLocation]
     stdout: StdioCollector { waitForEnd: true }
     onExited: function() {
       var text = String(stdout.text)
@@ -1320,7 +1330,9 @@ Panel {
   // External triggers: any process can fire a named event with one line,
   //   echo "person Front balcony" | socat - UNIX-CONNECT:<this socket>
   // (cameras without local RTSP, Home Assistant shell_commands, scripts).
-  // The protocol is "<motion|person|sound> <camera name>\n".
+  // The protocol is "<motion|person|sound> <camera name>\n". Events only
+  // fire for configured cameras with per-camera alerts on, so a local
+  // process cannot fabricate notifications for arbitrary names.
   readonly property string eventSocketPath: (Quickshell.env("XDG_RUNTIME_DIR")
       || (Quickshell.env("HOME") + "/.cache")) + "/omarchy-surv-events.sock"
 
@@ -1338,9 +1350,19 @@ Panel {
           if (line.length === 0) return
           var sp = line.indexOf(" ")
           var kind = (sp === -1 ? line : line.substring(0, sp)).toLowerCase()
-          var cam = sp === -1 ? "Event" : line.substring(sp + 1)
+          var cam = root.safeCamName(sp === -1 ? "" : line.substring(sp + 1))
           if (kind !== "motion" && kind !== "person" && kind !== "sound") {
             eventSocket.write("bad kind\n")
+            eventSocket.flush()
+            eventSocket.connected = false
+            return
+          }
+          // Same allowlist as the Frigate path: only opted-in cameras count.
+          var known = root.cameras.some(function(c) {
+            return c.alerts === true && String(c.name) === cam
+          })
+          if (!known) {
+            eventSocket.write("unknown camera\n")
             eventSocket.flush()
             eventSocket.connected = false
             return
@@ -1861,6 +1883,7 @@ Panel {
           Text {
             visible: cameras.length === 0 && !root.editing && !root.showDiscoveryPicker && !root.settingsOpen
             width: parent.width
+            textFormat: Text.PlainText
             text: root.go2rtcRunning
               ? strings.t("panel.empty")
               : strings.t("panel.go2rtcMissing")
@@ -2056,7 +2079,7 @@ Panel {
                   text: String(root.alertPollSec)
                   onEdited: function(t) {
                     var n = parseInt(t, 10)
-                    if (!isNaN(n)) { root.alertPollSec = Math.max(5, Math.min(600, n)); root.settingEdited() }
+                    if (!isNaN(n)) { root.alertPollSec = Math.max(5, Math.min(60, n)); root.settingEdited() }
                   }
                 }
                 FormField {
@@ -2074,7 +2097,7 @@ Panel {
                   text: String(root.alertCooldownSec)
                   onEdited: function(t) {
                     var n = parseInt(t, 10)
-                    if (!isNaN(n)) { root.alertCooldownSec = Math.max(5, Math.min(3600, n)); root.settingEdited() }
+                    if (!isNaN(n)) { root.alertCooldownSec = Math.max(5, Math.min(900, n)); root.settingEdited() }
                   }
                 }
               }
@@ -2084,7 +2107,7 @@ Panel {
                 placeholder: "http://192.168.1.20:5000"
                 text: root.frigateUrl
                 onEdited: function(t) {
-                  root.frigateUrl = String(t).trim().replace(/\/+$/, "")
+                  root.frigateUrl = root.validFrigateUrl(t)
                   root.frigateMaxId = 0
                   root.settingEdited()
                 }
