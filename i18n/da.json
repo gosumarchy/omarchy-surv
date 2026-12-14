@@ -71,7 +71,7 @@
   "settings.preview": "Forhåndsvisning",
   "settings.poll": "Interval (s)",
   "settings.sensitivity": "Følsomhed (%)",
-  "settings.cooldown": "Nedkøling (s)",
+  "settings.cooldown": "Afkøling (s)",
   "settings.frigate": "Frigate-URL (valgfri)",
   "settings.notifyOn": "Notifikationer: til",
   "settings.notifyOff": "Notifikationer: fra",

@@ -8,6 +8,8 @@ management.
 The repo **is** the plugin: `manifest.json` and `CameraWidget.qml` live at the
 root, exactly where `omarchy plugin add` expects them.
 
+![Surv panel](preview.png)
+
 ## What you get
 
 - A bar widget (`gosumarchy.surv`) with a camera glyph; the tooltip reports
@@ -41,9 +43,14 @@ the panel itself prints the exact steps.
 
 - **Runtime:** Omarchy 4+ (Quickshell shell + plugin system).
 - The go2rtc API is used only on `127.0.0.1`, and only its loopback port.
-- Sign-in credentials are passed to helpers via stdin (never visible in `ps`).
+- Sign-in credentials are passed to helpers via stdin (never visible in `ps`)
+  and stored with owner-only permissions (`0700` dir, `0600` file).
 - QR sign-in downloads nothing to disk; outbound follow-up URLs are restricted
   to `https://*.xiaomi.com`.
+- Every network fetch is capped in both bytes and seconds, so no response can
+  grow shell memory.
+- The local event socket accepts alerts only for configured cameras the user
+  opted in to watch; event names are sanitized before any display.
 
 ## Install
 
@@ -132,9 +139,11 @@ freedesktop `bell.oga` for motion, `dialog-warning.oga` for person).
 Three ways events reach Surv:
 
 1. **Built-in motion differ** — Surv periodically samples each watched camera's
-   go2rtc frame and compares it to a blended baseline; a sudden change above
-   the sensitivity fires a `motion` event. Works on **any streamed camera,
-   including Xiaomi** (whose relay exposes no event API).
+   go2rtc frame (a small re-encoded JPEG) and compares the **compressed byte
+   size** to a slowly blended baseline: a static scene repeats within ~0.3%,
+   movement in the frame changes the JPEG entropy by several percent. A change
+   above the sensitivity fires a `motion` event. Works on **any streamed
+   camera, including Xiaomi** (whose relay exposes no event API).
 2. **Frigate events** — set the optional `frigateUrl` setting and Surv polls
    `/api/events`, mapping real `person` / `sound` / `motion` labels to the
    matching sounds. Cameras must carry the same name in Surv and Frigate.
@@ -142,14 +151,18 @@ Three ways events reach Surv:
    ```bash
    echo "person Front balcony" | socat - UNIX-CONNECT:"$XDG_RUNTIME_DIR/omarchy-surv-events.sock"
    ```
-   Protocol: `<motion|person|sound> <camera name>` per line. Home Assistant
-   `shell_command`s and camera push automations plug in here. Quick manual
-   checks: `omarchy-shell gosumarchy.surv testPerson` / `testMotion`.
+   Protocol: `<motion|person|sound> <camera name>` per line. Only configured
+   cameras with per-camera alerts enabled fire; other names are rejected.
+   (Falls back to `~/.cache/omarchy-surv-events.sock` when
+   `$XDG_RUNTIME_DIR` is unset.) Home Assistant `shell_command`s and camera
+   push automations plug in here. Quick manual checks:
+   `omarchy-shell gosumarchy.surv testPerson` / `testMotion`.
 
-Settings: `alertPollSec` (sample cadence), `alertThreshold` (% of sampled
-pixels changed), `alertCooldownSec` (per camera+kind), `soundMotion`,
-`soundPerson`, `alertsNotify`, `frigateUrl`. Event sources are treated as
-untrusted input: names are sanitized and cameras must be opted-in to fire.
+Settings: `alertsEnabled` (master switch), `alertPollSec` (sample cadence),
+`alertThreshold` (% change in compressed frame size), `alertCooldownSec`
+(per camera+kind), `soundMotion`, `soundPerson`, `alertsNotify`, `frigateUrl`.
+Event sources are treated as untrusted input: names are sanitized and cameras
+must be opted-in to fire.
 
 ## Languages
 
@@ -160,13 +173,15 @@ language falls back to English per string — contribute a file in `i18n/`
 
 ## Repo layout
 
-| Path                | Role                                                |
-| ------------------- | --------------------------------------------------- |
-| `manifest.json`     | Omarchy plugin manifest (schema v1, `bar-widget`)   |
-| `CameraWidget.qml`  | The widget, panel, QR sign-in, and go2rtc orchestration |
-| `omarchy-cameras.svg` | Panel branding graphic                            |
-| `i18n/`             | UI strings per language (en, de, es, pt-BR, da)     |
-| `LICENSE`           | MIT                                                 |
+| Path                  | Role                                                |
+| --------------------- | --------------------------------------------------- |
+| `manifest.json`       | Omarchy plugin manifest (schema v1, `bar-widget`)   |
+| `CameraWidget.qml`    | The widget, panel, QR sign-in, and go2rtc orchestration |
+| `preview.png`         | Screenshot used by the README and the plugin marketplace |
+| `omarchy-cameras.svg` | Panel branding graphic                              |
+| `i18n/`               | UI strings per language (en, de, es, pt-BR, da)     |
+| `CHANGELOG.md`        | Notable changes per release                         |
+| `LICENSE`             | MIT                                                 |
 
 ## License
 
