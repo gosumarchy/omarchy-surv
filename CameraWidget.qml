@@ -315,10 +315,14 @@ Panel {
     // phantom motion alerts. Require a real 200 response of plausible JPEG
     // size, and skip the sample otherwise (baseline untouched).
     var m = text.match(/SURVGEN:\d+ SURVSIZE:(\d+) HTTP:(\d+)\s*$/)
-    if (!m) { alertNext(); return }
+    if (!m) { console.log("surv: unparsable sample for", name); alertNext(); return }
     var size = parseInt(m[1], 10)
     var status = parseInt(m[2], 10)
-    if (isNaN(size) || size < 1024 || status !== 200) { alertNext(); return }
+    if (isNaN(size) || size < 1024 || status !== 200) {
+      console.log("surv: dropped bad sample for", name, "size", size, "status", status)
+      alertNext(); return
+    }
+    console.log("surv: sample", name, "size", size, "gen", String(text).match(/SURVGEN:(\d+)/)[1])
 
     var prev = alertBaseline[name]
     var dev = 0
@@ -1258,13 +1262,19 @@ Panel {
     }
     stdout: StdioCollector { waitForEnd: true }
     onExited: function(code, killed) {
-      // Drop exits from runs the watchdog abandoned: their SURVGEN predates
-      // the live sample, so their bytes belong to another camera's fetch and
-      // attributing them notified the wrong label. A killed run the watchdog
-      // stopped before advancing still matches, and resumes the chain.
-      var m = String(stdout.text).match(/SURVGEN:(\d+) /)
-      if (!m || parseInt(m[1], 10) !== root.alertGen) return
-      if (code === 0 && !killed) handleFrameSize()
+      // Stale = an exit from a run the watchdog abandoned; its SURVGEN
+      // predates the live sample and its bytes belong to another camera, so
+      // it must not touch the chain (the newer run owns it). A current run
+      // with unparsable output (kill with no sentinel flush) still advances
+      // as a failed sample, otherwise alertBusy jams the chain.
+      // End-anchored: the shared StdioCollector may still hold previous
+      // runs' text, and the newest sentinel is the one this exit produced.
+      var m = String(stdout.text).match(/SURVGEN:(\d+) SURVSIZE:\d+ HTTP:\d+\s*$/)
+      if (m && parseInt(m[1], 10) !== root.alertGen) {
+        console.log("surv: dropped stale sample exit, gen", m[1], "current", root.alertGen)
+        return
+      }
+      if (code === 0 && !killed && m) handleFrameSize()
       else alertNext()
     }
   }
