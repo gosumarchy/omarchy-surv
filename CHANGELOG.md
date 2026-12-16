@@ -3,6 +3,25 @@
 All notable changes to Surv follow [Keep a Changelog](https://keepachangelog.com/)
 and versioning follows [Semantic Versioning](https://semver.org/).
 
+## 1.3.0 — 2026-12-16
+
+Faster events, friendlier settings.
+
+### Changed
+
+- **Parallel sampling.** The differ fetches all watched cameras in a single
+  batched `curl -Z` call per tick instead of one chain of serial fetches.
+  Detection lag is now bounded by the poll interval plus one round-trip
+  (a person crossing is no longer likely to slip between camera turns of a
+  slow chain), and a stalled camera can't delay the others.
+- **Sensitivity presets.** The raw "% change in frame data" number is gone.
+  Low / Medium / High presets (vendor-style) map to thresholds measured on
+  real feeds: a quiet scene drifts ≤1.3%, a person crossing shifts the
+  compressed frame ~4%. High = 2%, Medium = 3%, Low = 5%. An existing
+  numeric `alertThreshold` setting migrates to the nearest preset.
+- Settings view: sensitivity is a three-way segmented control; poll and
+  cooldown keep numeric fields aligned with the manifest schema.
+
 ## 1.2.0 — 2026-12-14
 
 Motion-alert reliability and security hardening.

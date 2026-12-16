@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "gosumarchy.surv",
   "name": "Surv",
-  "version": "1.2.0",
+  "version": "1.3.0",
   "author": "gosumarchy",
   "license": "MIT",
   "homepage": "https://github.com/gosumarchy/omarchy-surv",
@@ -22,7 +22,7 @@
       "cameras": [],
       "alertsEnabled": false,
       "alertPollSec": 10,
-      "alertThreshold": 3,
+      "alertSensitivity": "medium",
       "alertCooldownSec": 120,
       "frigateUrl": "",
       "soundMotion": "/usr/share/sounds/freedesktop/stereo/bell.oga",
@@ -55,13 +55,11 @@
         "defaultValue": 10
       },
       {
-        "key": "alertThreshold",
-        "type": "integer",
-        "label": "Motion sensitivity (% change in frame data)",
-        "min": 1,
-        "max": 20,
-        "step": 1,
-        "defaultValue": 3
+        "key": "alertSensitivity",
+        "type": "string",
+        "label": "Motion sensitivity",
+        "options": ["low", "medium", "high"],
+        "defaultValue": "medium"
       },
       {
         "key": "alertCooldownSec",

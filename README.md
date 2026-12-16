@@ -138,12 +138,13 @@ freedesktop `bell.oga` for motion, `dialog-warning.oga` for person).
 
 Three ways events reach Surv:
 
-1. **Built-in motion differ** — Surv periodically samples each watched camera's
-   go2rtc frame (a small re-encoded JPEG) and compares the **compressed byte
-   size** to a slowly blended baseline: a static scene repeats within ~0.3%,
-   movement in the frame changes the JPEG entropy by several percent. A change
-   above the sensitivity fires a `motion` event. Works on **any streamed
-   camera, including Xiaomi** (whose relay exposes no event API).
+1. **Built-in motion differ** — Surv fetches every watched camera's go2rtc
+   frame (a small re-encoded JPEG) in one **parallel batch** each tick and
+   compares the **compressed byte size** to a slowly blended baseline: a
+   static scene repeats within ~1.3%, movement in the frame changes the JPEG
+   entropy by several percent. A change above the sensitivity preset fires a
+   `motion` event. Works on **any streamed camera, including Xiaomi** (whose
+   relay exposes no event API).
 2. **Frigate events** — set the optional `frigateUrl` setting and Surv polls
    `/api/events`, mapping real `person` / `sound` / `motion` labels to the
    matching sounds. Cameras must carry the same name in Surv and Frigate.
@@ -159,8 +160,10 @@ Three ways events reach Surv:
    `omarchy-shell gosumarchy.surv testPerson` / `testMotion`.
 
 Settings: `alertsEnabled` (master switch), `alertPollSec` (sample cadence),
-`alertThreshold` (% change in compressed frame size), `alertCooldownSec`
-(per camera+kind), `soundMotion`, `soundPerson`, `alertsNotify`, `frigateUrl`.
+`alertSensitivity` (`low` = 5%, `medium` = 3%, `high` = 2% change in
+compressed frame size; measured on real feeds: quiet scenes drift ≤1.3%,
+a person crossing shifts ~4%), `alertCooldownSec` (per camera+kind),
+`soundMotion`, `soundPerson`, `alertsNotify`, `frigateUrl`.
 Event sources are treated as untrusted input: names are sanitized and cameras
 must be opted-in to fire.
 

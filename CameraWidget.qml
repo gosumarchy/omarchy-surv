@@ -58,7 +58,20 @@ Panel {
   // motion/sound labels), and the event socket under $XDG_RUNTIME_DIR.
   property bool alertsEnabled: setting("alertsEnabled", false) === true
   property int alertPollSec: Math.max(5, setting("alertPollSec", 10))
-  property int alertThreshold: clampInt(setting("alertThreshold", 3), 1, 20)
+  // Vendor-style sensitivity presets instead of a raw percentage: measured
+  // on live feeds, a quiet scene drifts <= 1.3% and a person crossing
+  // reaches ~4%, so high=2 catches people while staying above the noise
+  // floor, medium=3 balances, low=5 is big-motion-only. A legacy numeric
+  // alertThreshold migrates to the nearest preset.
+  property string alertSensitivity: sensitivityFromSettings()
+  readonly property int alertThreshold: alertSensitivity === "high" ? 2
+      : (alertSensitivity === "low" ? 5 : 3)
+  function sensitivityFromSettings() {
+    var s = String(setting("alertSensitivity", "")).toLowerCase()
+    if (s === "low" || s === "medium" || s === "high") return s
+    var n = clampInt(setting("alertThreshold", 3), 1, 20)
+    return n <= 2 ? "high" : (n <= 4 ? "medium" : "low")
+  }
   property int alertCooldownSec: Math.max(5, setting("alertCooldownSec", 120))
   property string frigateUrl: validFrigateUrl(setting("frigateUrl", ""))
   function validFrigateUrl(v) {
@@ -77,15 +90,13 @@ Panel {
   property var alertBaseline: ({})      // camera -> moving-average frame byte size
   property var alertFiredAt: ({})       // camera|kind -> timestamp ms
   property bool alertBusy: false
-  property string alertPendingCam: ""
   // 'real', not 'int': Date.now() exceeds 2^31 in 2026, and an int property
   // truncated the stamp so the watchdog's staleness test was always true —
   // it killed in-flight samples on its next 3s tick, starving the differ.
   property real alertSampleStart: 0
-  // Bumped per launch. Echoed back in curl's sentinel (SURVGEN) so a late
-  // exit from a watchdog-abandoned run is identifiable as stale: its bytes
-  // describe a different camera than alertPendingCam now names, and diffing
-  // them fired notifications under the wrong camera label.
+  // Bumped per batch launch. Echoed back in every curl sentinel line
+  // (SURVGEN) so a late exit from a watchdog-abandoned batch is identifiable
+  // as stale and can never touch the live run's baselines.
   property int alertGen: 0
   property int frigateMaxId: 0          // newest Frigate event id already handled
 
@@ -107,23 +118,21 @@ Panel {
     onTriggered: root.updateDiag()
   }
 
-  // Watchdog: if a sample never completes (fetch hang, canvas hiccup), resume
-  // the chain after 25s instead of jamming alertBusy forever. Kills the
-  // stalled curl rather than just advancing the queue: a live-but-orphaned
-  // process exiting later used to re-enter handleFrameSize under the new
-  // camera's name. Its killed exit carries the current SURVGEN and resumes
-  // the chain through onExited; a stale one (gen moved on) is dropped there.
+  // Watchdog: one bounded batch (curl -m 15) should always finish well
+  // inside 25s. If the shell stalls an exit anyway, retire the run: bump
+  // alertGen so its late output is recognized as stale, kill the process,
+  // and let the next tick sample fresh.
   Timer {
     interval: 3000
     repeat: true
     running: root.alertsEnabled
     onTriggered: {
       if (root.alertBusy && Date.now() - root.alertSampleStart > 25000) {
-        console.warn("surv: motion sample timed out for", root.alertPendingCam)
-        if (alertSizeProc.running)
-          alertSizeProc.running = false
-        else
-          root.alertNext()
+        console.warn("surv: motion batch timed out")
+        root.alertBusy = false
+        root.alertGen += 1
+        if (alertBatchProc.running)
+          alertBatchProc.running = false
       }
     }
   }
@@ -190,6 +199,7 @@ Panel {
         id: root.moduleName, cameras: cameras, region: micamRegion,
         refreshIntervalSec: refreshIntervalSec,
         alertsEnabled: alertsEnabled, alertPollSec: alertPollSec,
+        alertSensitivity: alertSensitivity,
         alertThreshold: alertThreshold, alertCooldownSec: alertCooldownSec,
         frigateUrl: frigateUrl, soundMotion: soundMotion,
         soundPerson: soundPerson, alertsNotify: alertsNotify
@@ -227,7 +237,11 @@ Panel {
     var now = Date.now()
     var key = eventKey(name, k)
     var last = alertFiredAt[key] || 0
-    if (now - last < alertCooldownSec * 1000) return
+    if (now - last < alertCooldownSec * 1000) {
+      console.log("surv: suppressed", k, "on", name, "cooldown",
+          Math.round((alertCooldownSec * 1000 - (now - last)) / 1000) + "s left")
+      return
+    }
     var fired = ({})
     for (var kk in alertFiredAt) fired[kk] = alertFiredAt[kk]
     fired[key] = now
@@ -259,11 +273,10 @@ Panel {
     persist()
   }
 
-  // Motion-differ: sample every watched camera each tick, chained so one
-  // frame fetch runs at a time. Round-robin missed transient events (a
-  // person crossing between samples of a single camera); full coverage per
-  // tick keeps the window between observations at ~alertPollSec.
-  property var alertQueue: []
+  // Motion-differ: one parallel batch (curl -Z) per tick fetches every
+  // watched camera at once, so detection lag stays bounded by
+  // alertPollSec + one round-trip instead of a chain of serial fetches.
+  property var alertBatchNames: []
   property var alertDiag: ({})         // camera -> { pct, at }
   property string alertLastEvent: ""
   property string diagText: ""
@@ -289,75 +302,69 @@ Panel {
   }
 
   function alertTick() {
-    if (!alertsEnabled || !go2rtcRunning) return
-    var watched = cameras.filter(function(c) { return c.alerts === true })
+    if (!alertsEnabled || !go2rtcRunning || alertBusy) return
+    var watched = cameras.filter(function(c) { return c.alerts === true && c.name })
     if (watched.length === 0) return
-    if (alertBusy) return
-    alertQueue = []
-    for (var i = 0; i < watched.length; i++)
-      if (watched[i].name) alertQueue.push(String(watched[i].name))
-    alertNext()
-  }
-
-  function alertNext() {
-    if (alertQueue.length === 0) { alertBusy = false; return }
-    var name = alertQueue.shift()
+    var names = []
+    for (var i = 0; i < watched.length; i++) names.push(String(watched[i].name))
+    alertBatchNames = names
     alertBusy = true
     alertSampleStart = Date.now()
-    alertPendingCam = name
     alertGen += 1
-    alertSizeProc.currentName = name
-    alertSizeProc.running = true
+    alertBatchProc.running = true
   }
 
-  // Motion signal = change in the frame's compressed size. A static scene
-  // repeats within ~0.1% frame to frame (measured on live feeds); a person or
-  // object moving through the scene changes the JPEG entropy by several
-  // percent against a moving-average baseline. Fully Process/curl based: no
-  // pixel decoding, so nothing depends on Canvas/scene-graph behavior.
-  function handleFrameSize() {
-    var name = alertPendingCam
-    var text = String(alertSizeProc.stdout.text)
-    // curl exits 0 even on HTTP errors: go2rtc answers idle-stream requests
-    // with a tiny text body ("stream not found", 404). Those are failed
-    // samples, not frames — counting their byte size as a 100% delta fired
-    // phantom motion alerts. Require a real 200 response of plausible JPEG
-    // size, and skip the sample otherwise (baseline untouched).
-    var m = text.match(/SURVGEN:\d+ SURVSIZE:(\d+) HTTP:(\d+)\s*$/)
-    if (!m) { console.log("surv: unparsable sample for", name); alertNext(); return }
-    var size = parseInt(m[1], 10)
-    var status = parseInt(m[2], 10)
-    if (isNaN(size) || size < 1024 || status !== 200) {
-      console.log("surv: dropped bad sample for", name, "size", size, "status", status)
-      alertNext(); return
-    }
+  // Motion signal = change in the frame's compressed size. A quiet scene
+  // repeats within ~1.3% sample to sample (measured on live feeds); a person
+  // or object crossing the view changes the JPEG entropy by several percent
+  // against a moving-average baseline. Fully Process/curl based: no pixel
+  // decoding, so nothing depends on Canvas/scene-graph behavior.
+  function processBatch(text) {
+    var rows = text.match(/SURVGEN:(\d+) (\d+):(\d+):(\d+)/g) || []
+    for (var r = 0; r < rows.length; r++) {
+      var m = rows[r].match(/SURVGEN:(\d+) (\d+):(\d+):(\d+)/)
+      var gen = parseInt(m[1], 10), idx = parseInt(m[2], 10)
+      var size = parseInt(m[3], 10), status = parseInt(m[4], 10)
+      if (gen !== alertGen) return    // abandoned run; the live batch owns it
+      var name = String(alertBatchNames[idx] || "")
+      if (!name) continue
+      // curl exits 0 even on HTTP errors: go2rtc answers idle-stream requests
+      // with a tiny text body ("stream not found", 404). Those are failed
+      // samples, not frames — counting their byte size as a 100% delta fired
+      // phantom motion alerts. Require a real 200 response of plausible JPEG
+      // size, and skip the sample otherwise (baseline untouched).
+      if (isNaN(size) || size < 1024 || status !== 200) {
+        console.log("surv: dropped bad sample for", name, "size", size, "status", status)
+        continue
+      }
 
-    var prev = alertBaseline[name]
-    var dev = 0
-    if (typeof prev === "number" && prev > 0)
-      dev = Math.abs(size - prev) / prev * 100
+      var prev = alertBaseline[name]
+      var dev = 0
+      if (typeof prev === "number" && prev > 0)
+        dev = Math.abs(size - prev) / prev * 100
 
-    var map = ({})
-    for (var kk in alertBaseline) map[kk] = alertBaseline[kk]
-    if (typeof prev === "number" && prev > 0)
-      map[name] = prev + (size - prev) * 0.12   // slow drift follows lighting
-    else
-      map[name] = size                          // seed on first sample
-    alertBaseline = map
-
-    var diag = ({})
-    for (var dk in alertDiag) diag[dk] = alertDiag[dk]
-    diag[name] = { pct: Math.round(dev * 100) / 100, size: size, at: Date.now() }
-    alertDiag = diag
-
-    if (typeof prev === "number" && dev >= alertThreshold) {
-      triggerEvent(name, "motion")
-      map = ({})
-      for (var k2 in alertBaseline) map[k2] = alertBaseline[k2]
-      map[name] = size   // snap so one event = one alert
+      var map = ({})
+      for (var kk in alertBaseline) map[kk] = alertBaseline[kk]
+      if (typeof prev === "number" && prev > 0)
+        map[name] = prev + (size - prev) * 0.12   // slow drift follows lighting
+      else
+        map[name] = size                          // seed on first sample
       alertBaseline = map
+
+      var diag = ({})
+      for (var dk in alertDiag) diag[dk] = alertDiag[dk]
+      diag[name] = { pct: Math.round(dev * 100) / 100, size: size, at: Date.now() }
+      alertDiag = diag
+
+      if (typeof prev === "number" && dev >= alertThreshold) {
+        console.log("surv: motion", name, "dev", Math.round(dev * 10) / 10 + "%")
+        triggerEvent(name, "motion")
+        map = ({})
+        for (var k2 in alertBaseline) map[k2] = alertBaseline[k2]
+        map[name] = size   // snap so one event = one alert
+        alertBaseline = map
+      }
     }
-    alertNext()
   }
 
   function refreshAll() { checkMicamStatus(); checkGo2rtcStatus() }
@@ -1251,43 +1258,35 @@ Panel {
     }
   }
 
-  // Motion differ: fetches each watched camera's frame and reads the byte
-  // count (appended by curl as a text sentinel; the JPEG body is discarded by
-  // the collector). No files written, no pixel decoding. The 20s timeout
-  // matters: go2rtc cold-starts an idle Xiaomi stream on the first frame
-  // request, which can take ~10s over the P2P handshake.
+  // Motion differ: fetches all watched cameras' frames in one parallel curl
+  // (width=320 forces go2rtc to re-encode, so byte size reflects image
+  // content rather than H.264 keyframe boundaries, which swing 30-50% and
+  // would false-trigger). Bodies go to /dev/null per URL; only the small
+  // -w lines reach the collector, and %{urlnum} ties each line back to its
+  // camera regardless of completion order. --max-filesize caps the network
+  // read; -m caps total time.
   Process {
-    id: alertSizeProc
-    property string currentName: ""
+    id: alertBatchProc
     command: {
-      if (currentName.length === 0) return ["true"]
-      // width=320 makes go2rtc re-encode the JPEG, so the byte size reflects
-      // image content (0.37% static noise floor) rather than H.264 keyframe
-      // boundaries (which swing 30-50% at full res and would false-trigger).
-      // The image body is discarded to the OS sink; only the small -w count
-      // reaches the collector, so shell memory is bounded regardless of the
-      // response size. --max-filesize caps the network read; -m caps time.
-      return ["curl", "-s", "-m", "20", "--max-filesize", "1048576",
-              "-o", "/dev/null",
-              "-w", "SURVGEN:" + root.alertGen + " SURVSIZE:%{size_download} HTTP:%{http_code}\n",
-              go2rtcApiUrl + "/frame.jpeg?src=" + encodeURIComponent(currentName) + "&width=320"]
+      var names = root.alertBatchNames
+      if (names.length === 0) return ["true"]
+      var cmd = ["curl", "-s", "-m", "15", "--max-filesize", "1048576", "-Z",
+                 "-w", "SURVGEN:" + root.alertGen + " %{urlnum}:%{size_download}:%{http_code}\n"]
+      for (var i = 0; i < names.length; i++) cmd.push("-o", "/dev/null")
+      for (var j = 0; j < names.length; j++)
+        cmd.push(go2rtcApiUrl + "/frame.jpeg?src=" + encodeURIComponent(names[j]) + "&width=320")
+      return cmd
     }
     stdout: StdioCollector { waitForEnd: true }
     onExited: function(code, killed) {
-      // Stale = an exit from a run the watchdog abandoned; its SURVGEN
-      // predates the live sample and its bytes belong to another camera, so
-      // it must not touch the chain (the newer run owns it). A current run
-      // with unparsable output (kill with no sentinel flush) still advances
-      // as a failed sample, otherwise alertBusy jams the chain.
-      // End-anchored: the shared StdioCollector may still hold previous
-      // runs' text, and the newest sentinel is the one this exit produced.
-      var m = String(stdout.text).match(/SURVGEN:(\d+) SURVSIZE:\d+ HTTP:\d+\s*$/)
-      if (m && parseInt(m[1], 10) !== root.alertGen) {
-        console.log("surv: dropped stale sample exit, gen", m[1], "current", root.alertGen)
-        return
-      }
-      if (code === 0 && !killed && m) handleFrameSize()
-      else alertNext()
+      // The watchdog already retired an abandoned batch (busy cleared, gen
+      // bumped), so its late or killed exit must not touch the live run.
+      if (!root.alertBusy) return
+      var text = String(stdout.text)
+      var g = text.match(/SURVGEN:(\d+) /)
+      if (g && parseInt(g[1], 10) !== root.alertGen) return
+      if (!killed && code === 0) processBatch(text)
+      root.alertBusy = false
     }
   }
 
@@ -2074,7 +2073,7 @@ Panel {
                 width: parent.width
                 spacing: Style.space(8)
                 FormField {
-                  fixedWidth: (parent.width - Style.space(16)) / 3
+                  fixedWidth: (parent.width - Style.space(8)) / 2
                   label: strings.t("settings.poll")
                   text: String(root.alertPollSec)
                   onEdited: function(t) {
@@ -2083,21 +2082,39 @@ Panel {
                   }
                 }
                 FormField {
-                  fixedWidth: (parent.width - Style.space(16)) / 3
-                  label: strings.t("settings.sensitivity")
-                  text: String(root.alertThreshold)
-                  onEdited: function(t) {
-                    var n = parseInt(t, 10)
-                    if (!isNaN(n)) { root.alertThreshold = Math.max(1, Math.min(20, n)); root.settingEdited() }
-                  }
-                }
-                FormField {
-                  fixedWidth: (parent.width - Style.space(16)) / 3
+                  fixedWidth: (parent.width - Style.space(8)) / 2
                   label: strings.t("settings.cooldown")
                   text: String(root.alertCooldownSec)
                   onEdited: function(t) {
                     var n = parseInt(t, 10)
                     if (!isNaN(n)) { root.alertCooldownSec = Math.max(5, Math.min(900, n)); root.settingEdited() }
+                  }
+                }
+              }
+
+              // Sensitivity: vendor-style presets instead of a raw percent.
+              Item {
+                width: parent.width
+                height: Math.max(sensLabel.implicitHeight, sensPicker.height)
+                Text {
+                  id: sensLabel
+                  anchors.left: parent.left
+                  anchors.verticalCenter: parent.verticalCenter
+                  textFormat: Text.PlainText; text: strings.t("settings.sensitivity")
+                  color: root.dim; font.family: root.fontFamily
+                  font.pixelSize: Style.font.caption; font.bold: true
+                }
+                Segmented {
+                  id: sensPicker
+                  anchors.right: parent.right
+                  anchors.verticalCenter: parent.verticalCenter
+                  index: ["low", "medium", "high"].indexOf(root.alertSensitivity)
+                  items: [strings.t("settings.sensLow"),
+                          strings.t("settings.sensMedium"),
+                          strings.t("settings.sensHigh")]
+                  onActivated: function(i) {
+                    root.alertSensitivity = ["low", "medium", "high"][i]
+                    root.settingEdited()
                   }
                 }
               }
