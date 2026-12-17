@@ -164,7 +164,6 @@ Panel {
   property string micamRegion: setting("region", "de")
   property string micamError: ""
   property var micamServiceStates: ({})  // did -> { active, port }
-  property bool servicesChecked: false
 
   property bool qrWaiting: false
   property string qrStatus: ""
@@ -277,6 +276,7 @@ Panel {
   // watched camera at once, so detection lag stays bounded by
   // alertPollSec + one round-trip instead of a chain of serial fetches.
   property var alertBatchNames: []
+  property var alertBadStreak: ({})     // camera -> consecutive failed samples
   property var alertDiag: ({})         // camera -> { pct, at }
   property string alertLastEvent: ""
   property string diagText: ""
@@ -335,6 +335,26 @@ Panel {
       // size, and skip the sample otherwise (baseline untouched).
       if (isNaN(size) || size < 1024 || status !== 200) {
         console.log("surv: dropped bad sample for", name, "size", size, "status", status)
+        // A watched camera producing back-to-back dead samples means its
+        // relay died (typically: camera slept, micam exited). Wake it so
+        // alerting resumes; micam's own idle-exit keeps this bounded.
+        var streak = (alertBadStreak[name] || 0) + 1
+        var st = ({})
+        for (var sk in alertBadStreak) st[sk] = alertBadStreak[sk]
+        st[name] = streak
+        alertBadStreak = st
+        if (streak >= 5) {
+          var cam = null
+          for (var ci = 0; ci < cameras.length; ci++)
+            if (String(cameras[ci].name) === name) cam = cameras[ci]
+          if (cam && cam.did && micamAuthenticated && !serviceActiveFor(cam.did)) {
+            console.log("surv: reviving relay for watched camera", name)
+            startMicamService(cam.did, name)
+          }
+          st = ({})
+          for (var sk2 in alertBadStreak) if (sk2 !== name) st[sk2] = alertBadStreak[sk2]
+          alertBadStreak = st
+        }
         continue
       }
 
@@ -342,6 +362,11 @@ Panel {
       var dev = 0
       if (typeof prev === "number" && prev > 0)
         dev = Math.abs(size - prev) / prev * 100
+      if (alertBadStreak[name]) {
+        var bs = ({})
+        for (var bk in alertBadStreak) if (bk !== name) bs[bk] = alertBadStreak[bk]
+        alertBadStreak = bs            // good sample clears the streak
+      }
 
       var map = ({})
       for (var kk in alertBaseline) map[kk] = alertBaseline[kk]
@@ -1031,12 +1056,15 @@ Panel {
 
       // Probe failed. If we have a DID and micam is authenticated, spin up the relay.
       if (currentDid && micamAuthenticated) {
-        if (!serviceActiveFor(currentDid)) startMicamService(currentDid, streamId)
-        else {
+        if (!serviceActiveFor(currentDid)) {
+          checkMicamLiveProc.retried = false   // fresh user open gets its own retry budget
+          startMicamService(currentDid, streamId)
+        } else {
           setState(streamId, "probing", "Relay warming up…")
           checkMicamLiveProc.currentDid = currentDid
           checkMicamLiveProc.currentStreamName = streamId
           checkMicamLiveProc.currentAttempt = 0
+          checkMicamLiveProc.retried = false   // fresh user open gets its own retry budget
           waitLiveTimer.restart()
         }
         return
@@ -1071,7 +1099,11 @@ Panel {
       if ((m = out.match(/auth=(\d)/))) micamAuthenticated = m[1] === "1"
       if ((m = out.match(/java=(\d)/))) micamJavaReady = m[1] === "1"
       if ((m = out.match(/user=(\S+)/))) micamUserId = m[1]
-      if (micamAuthenticated && cameras.length > 0 && !servicesChecked) checkMicamServices()
+      // Keep the service map fresh: relays exit on their own when a camera
+      // sleeps, so a one-shot check would leave stale "active" entries that
+      // block restarts. Auto-start missing relays only while the panel is
+      // open; nothing pokes sleeping cameras unattended from here.
+      if (micamAuthenticated && cameras.length > 0) checkMicamServices()
     }
   }
 
@@ -1091,9 +1123,10 @@ Panel {
         if (m) states[m[1]] = { active: true, port: portForDid(m[1]) }
       }
       micamServiceStates = states
-      servicesChecked = true
-      // Start any missing DIDs referenced by cameras
-      if (micamAuthenticated) {
+      // Start any missing DIDs referenced by cameras — but only while the
+      // panel is open, so a sleeping camera is not woken on every 30 s
+      // status tick.
+      if (micamAuthenticated && root.opened) {
         for (var c = 0; c < cameras.length; c++) {
           var cam = cameras[c]
           if (cam.did && !states[cam.did]) startMicamService(cam.did, cam.name)
@@ -1119,6 +1152,7 @@ Panel {
     property string currentDid: ""
     property string currentStreamName: ""
     property int currentAttempt: 0
+    property bool retried: false
     command: ["curl", "-s", "--max-time", "2", "-r", "0-0",
               "http://127.0.0.1:" + portForDid(currentDid) + "/cam.ts"]
     onExited: function(code) {
@@ -1130,8 +1164,17 @@ Panel {
         rewireStreamProc.currentDid = currentDid
         rewireStreamProc.running = true
         waitLiveTimer.stop()
-      } else if (currentAttempt > 20) {
-        if (currentStreamName) setState(currentStreamName, "error", "Relay did not come up in time")
+      } else if (currentAttempt > 30 && !retried) {
+        // Waking a sleeping Xiaomi camera plus the TUTK P2P handshake can
+        // outlast a single patience window. Restart the relay once and keep
+        // waiting; only then surface the error.
+        console.log("surv: retrying relay for", currentDid)
+        retried = true
+        currentAttempt = 0
+        startMicamService(currentDid, currentStreamName)
+      } else if (currentAttempt > 60) {
+        if (currentStreamName) setState(currentStreamName, "error",
+          "Relay did not come up — the camera may be asleep. Try again in a minute.")
         waitLiveTimer.stop()
       } else {
         currentAttempt++

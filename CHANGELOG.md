@@ -3,6 +3,27 @@
 All notable changes to Surv follow [Keep a Changelog](https://keepachangelog.com/)
 and versioning follows [Semantic Versioning](https://semver.org/).
 
+## 1.3.1 — 2026-12-17
+
+Wake-from-sleep reliability for Xiaomi relays.
+
+### Fixed
+
+- **"Relay did not come up in time" after cameras sleep.** Xiaomi cameras
+  stop sending when idle; the micam relay exits by design. The next wake-up
+  needs a full P2P handshake plus the camera booting, which outlasted the
+  old 60 s wait. Surv now waits 90 s, restarts the relay once on its own,
+  and only then reports — with a message that says what happened.
+- **Stale relay state within a session.** The relay service map was probed
+  once per shell session; relays that died later (sleeping camera) looked
+  "active" forever and blocked restarts. The map now refreshes with every
+  status check.
+
+### Added
+
+- The motion differ revives a watched camera's relay automatically after
+  five consecutive dead samples, so alerting resumes by itself.
+
 ## 1.3.0 — 2026-12-16
 
 Faster events, friendlier settings.
