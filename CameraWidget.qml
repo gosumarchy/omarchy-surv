@@ -338,12 +338,14 @@ Panel {
         // A watched camera producing back-to-back dead samples means its
         // relay died (typically: camera slept, micam exited). Wake it so
         // alerting resumes; micam's own idle-exit keeps this bounded.
+        // Three consecutive drops (~30 s) balance fast recovery against
+        // briefly-flaky go2rtc responses.
         var streak = (alertBadStreak[name] || 0) + 1
         var st = ({})
         for (var sk in alertBadStreak) st[sk] = alertBadStreak[sk]
         st[name] = streak
         alertBadStreak = st
-        if (streak >= 5) {
+        if (streak >= 3) {
           var cam = null
           for (var ci = 0; ci < cameras.length; ci++)
             if (String(cameras[ci].name) === name) cam = cameras[ci]

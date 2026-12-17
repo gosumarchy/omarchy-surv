@@ -3,6 +3,18 @@
 All notable changes to Surv follow [Keep a Changelog](https://keepachangelog.com/)
 and versioning follows [Semantic Versioning](https://semver.org/).
 
+## 1.3.2 — 2026-12-17
+
+Faster recovery when a Xiaomi camera drops its stream.
+
+### Changed
+
+- The motion differ now revives a watched camera's dead relay after three
+  consecutive dead samples (~30 s) instead of five (~50 s).
+- Documented the recommended `micam@.service` unit: `Restart=always`,
+  because micam exits with status 0 when the camera stops sending and an
+  `on-failure` policy would leave the stream dead.
+
 ## 1.3.1 — 2026-12-17
 
 Wake-from-sleep reliability for Xiaomi relays.

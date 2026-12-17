@@ -39,7 +39,10 @@ and never dies silently.
 
 `micam` is optional, only for Xiaomi models that lack LAN RTSP. Build it from
 a pinned checkout of its repository when the panel's setup hint asks for it —
-the panel itself prints the exact steps.
+the panel itself prints the exact steps. Install it as a per-device template
+unit (`micam@<did>.service`) with `Restart=always`: the cameras drop their
+P2P sessions whenever they please, and micam exits cleanly when that happens
+— an `on-failure` policy would leave the stream dead.
 
 - **Runtime:** Omarchy 4+ (Quickshell shell + plugin system).
 - The go2rtc API is used only on `127.0.0.1`, and only its loopback port.
