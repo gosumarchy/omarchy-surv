@@ -85,6 +85,7 @@ Panel {
   property string soundPerson: String(setting("soundPerson",
     "/usr/share/sounds/freedesktop/stereo/dialog-warning.oga"))
   property bool alertsNotify: setting("alertsNotify", true) === true
+  property bool alertLive: setting("alertLive", true) !== false
 
   property bool settingsOpen: false
   property var alertBaseline: ({})      // camera -> moving-average frame byte size
@@ -188,8 +189,12 @@ Panel {
   // Kick off status checks once at plugin load.
   Component.onCompleted: {
     deviceIdProc.running = true
-    Qt.callLater(function() { root.checkMicamStatus(); root.checkGo2rtcStatus() })
+    Qt.callLater(function() { root.checkMicamStatus(); root.checkGo2rtcStatus(); root.syncLive() })
   }
+
+  onCamerasChanged: Qt.callLater(function() { root.syncLive() })
+  onAlertsEnabledChanged: Qt.callLater(function() { root.syncLive() })
+  onAlertLiveChanged: Qt.callLater(function() { root.syncLive() })
 
   // === PERSISTENCE ===
   function persist() {
@@ -201,7 +206,8 @@ Panel {
         alertSensitivity: alertSensitivity,
         alertThreshold: alertThreshold, alertCooldownSec: alertCooldownSec,
         frigateUrl: frigateUrl, soundMotion: soundMotion,
-        soundPerson: soundPerson, alertsNotify: alertsNotify
+        soundPerson: soundPerson, alertsNotify: alertsNotify,
+        alertLive: alertLive
       }
       root.bar.shell.updateEntryInline(root.moduleName, entry)
     }
@@ -277,6 +283,7 @@ Panel {
   // alertPollSec + one round-trip instead of a chain of serial fetches.
   property var alertBatchNames: []
   property var alertBadStreak: ({})     // camera -> consecutive failed samples
+  property var liveSubs: []             // active live subscriptions
   property var alertDiag: ({})         // camera -> { pct, at }
   property string alertLastEvent: ""
   property string diagText: ""
@@ -288,11 +295,12 @@ Panel {
     for (var i = 0; i < watched.length; i++) {
       var n = String(watched[i].name || "")
       var d = alertDiag[n]
+      var tag = liveHealthyFor(n) ? "live" : "poll"
       if (d && d.at)
-        parts.push(n + " " + Commons.I18n.formatNumber(d.pct, 1) + "% "
+        parts.push(n + " [" + tag + "] " + Commons.I18n.formatNumber(d.pct, 1) + "% "
             + Math.round((now - d.at) / 1000) + "s")
       else
-        parts.push(n + " —")
+        parts.push(n + " [" + tag + "] —")
     }
     var head = alertsEnabled
         ? (go2rtcRunning ? "differ active • " : "go2rtc down • ")
@@ -302,9 +310,12 @@ Panel {
   }
 
   function alertTick() {
-    if (!alertsEnabled || !go2rtcRunning || alertBusy) return
-    var watched = cameras.filter(function(c) { return c.alerts === true && c.name })
-    if (watched.length === 0) return
+    if (!alertsEnabled || !go2rtcRunning) return
+    syncLive()   // cheap reconcile; also covers changes missed by handlers
+    var watched = cameras.filter(function(c) {
+      return c.alerts === true && c.name && !liveHealthyFor(String(c.name))
+    })
+    if (watched.length === 0 || alertBusy) return
     var names = []
     for (var i = 0; i < watched.length; i++) names.push(String(watched[i].name))
     alertBatchNames = names
@@ -359,42 +370,194 @@ Panel {
         }
         continue
       }
+      applyDifferSample(name, size)
+    }
+  }
 
-      var prev = alertBaseline[name]
-      var dev = 0
-      if (typeof prev === "number" && prev > 0)
-        dev = Math.abs(size - prev) / prev * 100
-      if (alertBadStreak[name]) {
-        var bs = ({})
-        for (var bk in alertBadStreak) if (bk !== name) bs[bk] = alertBadStreak[bk]
-        alertBadStreak = bs            // good sample clears the streak
-      }
+  // Warm-up path: track the instantaneous level without firing, so the
+  // baseline ends warm-up at the producer's settled value rather than a
+  // blend contaminated by startup keyframe bursts (45 s covers rate-control
+  // convergence after every (re)connect; producers also churn when viewers
+  // like mpv join or leave).
+  function warmDifferSample(name, size) {
+    if (typeof size !== "number" || size < 1024) return
+    var map = ({})
+    for (var kk in alertBaseline) map[kk] = alertBaseline[kk]
+    map[name] = size
+    alertBaseline = map
+  }
 
-      var map = ({})
-      for (var kk in alertBaseline) map[kk] = alertBaseline[kk]
-      if (typeof prev === "number" && prev > 0)
-        map[name] = prev + (size - prev) * 0.12   // slow drift follows lighting
-      else
-        map[name] = size                          // seed on first sample
+  // Shared motion math for every sampler backend (batch differ + live
+  // subscriptions): deviate the sample's byte size from a slowly blended
+  // baseline, alert past the sensitivity preset, and snap the baseline on
+  // fire so one burst of movement equals one alert.
+  function applyDifferSample(name, size, blend) {
+    if (typeof size !== "number" || size < 1024) return
+    if (alertBadStreak[name]) {
+      var bs = ({})
+      for (var bk in alertBadStreak) if (bk !== name) bs[bk] = alertBadStreak[bk]
+      alertBadStreak = bs            // good sample clears the streak
+    }
+
+    var prev = alertBaseline[name]
+    var dev = 0
+    if (typeof prev === "number" && prev > 0)
+      dev = Math.abs(size - prev) / prev * 100
+
+    var map = ({})
+    for (var kk in alertBaseline) map[kk] = alertBaseline[kk]
+    if (typeof prev === "number" && prev > 0)
+      map[name] = prev + (size - prev) * (blend || 0.12)  // slow drift follows lighting
+    else
+      map[name] = size                          // seed on first sample
+    alertBaseline = map
+
+    var diag = ({})
+    for (var dk in alertDiag) diag[dk] = alertDiag[dk]
+    diag[name] = { pct: Math.round(dev * 100) / 100, size: size, at: Date.now() }
+    alertDiag = diag
+
+    if (typeof prev === "number" && dev >= alertThreshold) {
+      console.log("surv: motion", name, "dev", Math.round(dev * 10) / 10 + "%")
+      triggerEvent(name, "motion")
+      map = ({})
+      for (var k2 in alertBaseline) map[k2] = alertBaseline[k2]
+      map[name] = size   // snap so one event = one alert
       alertBaseline = map
-
-      var diag = ({})
-      for (var dk in alertDiag) diag[dk] = alertDiag[dk]
-      diag[name] = { pct: Math.round(dev * 100) / 100, size: size, at: Date.now() }
-      alertDiag = diag
-
-      if (typeof prev === "number" && dev >= alertThreshold) {
-        console.log("surv: motion", name, "dev", Math.round(dev * 10) / 10 + "%")
-        triggerEvent(name, "motion")
-        map = ({})
-        for (var k2 in alertBaseline) map[k2] = alertBaseline[k2]
-        map[name] = size   // snap so one event = one alert
-        alertBaseline = map
-      }
     }
   }
 
   function refreshAll() { checkMicamStatus(); checkGo2rtcStatus() }
+
+  // === LIVE SUBSCRIPTIONS ===
+  // Per watched camera a persistent MJPEG subscription against a
+  // transcoded virtual stream (ffmpeg:<cam>#video=mjpeg): every frame's
+  // JPEG byte count is a motion sample, arriving ~1-2 s after movement
+  // starts instead of the ~8-15 s snapshot-poll cycle. The batch differ
+  // keeps covering cameras whose subscription is unhealthy or when
+  // alertLive is off.
+  function syncLive() {
+    var wanted = []
+    if (alertLive && alertsEnabled)
+      wanted = cameras.filter(function(c) { return c.alerts === true && c.name })
+    for (var i = liveSubs.length - 1; i >= 0; i--) {
+      var sub = liveSubs[i]
+      if (!wanted.some(function(c) { return String(c.name) === sub.camName })) {
+        liveSubs.splice(i, 1)
+        sub.shutdown()
+      }
+    }
+    liveSubs = liveSubs.slice()
+    for (var j = 0; j < wanted.length; j++) {
+      var nm = String(wanted[j].name)
+      var have = false
+      for (var k = 0; k < liveSubs.length; k++)
+        if (liveSubs[k].camName === nm) have = true
+      if (!have) {
+        var obj = liveComp.createObject(root, { camName: nm })
+        liveSubs.push(obj)
+        obj.connect()
+      }
+    }
+    liveSubs = liveSubs.slice()
+  }
+
+  function liveHealthyFor(name) {
+    for (var i = 0; i < liveSubs.length; i++) {
+      var s = liveSubs[i]
+      if (s.camName === name && Date.now() - s.lastSampleAt < 20000) return true
+    }
+    return false
+  }
+
+  Component {
+    id: liveComp
+    Item {
+      id: self_
+      width: 0; height: 0; visible: false
+      property string camName: ""
+      readonly property string streamName: "surv-live-" + camName.replace(/[^\w.-]/g, "_")
+      property real lastSampleAt: 0
+      property real startedAt: 0
+      property int retryAttempt: 0
+      property bool stopping: false
+      property var bucket: ({ sum: 0, n: 0, t0: 0 })
+
+      function connect() {
+        if (!stopping) { self_.startedAt = Date.now(); regProc.running = true }
+      }
+      function shutdown() {
+        stopping = true
+        retryTimer.stop()
+        if (subProc.running) subProc.running = false
+        if (regProc.running) regProc.running = false
+        delProc.running = true   // remove the virtual stream from go2rtc
+      }
+      function feed(size) {
+        // Guards: a stray byte sequence inside JPEG entropy can mimic the
+        // split marker; implausible part sizes are ignored outright.
+        if (size < 1024 || size > 1048576) return
+        retryAttempt = 0
+        lastSampleAt = Date.now()
+        var b = bucket
+        var now = Date.now()
+        if (!b.t0) b.t0 = now
+        b.sum += size; b.n += 1
+        if (now - b.t0 < 1000) return
+        // A (re)connected producer bursts keyframes and bitrate changes for
+        // its first seconds; treat that as warm-up: seed the baseline only,
+        // never fire, for 45 s after each connect.
+        if (now - self_.startedAt < 45000) {
+          root.warmDifferSample(self_.camName, b.sum / b.n)
+        } else {
+          // Live cadence ~1 sample/s vs the batch differ's ~10s, so the
+          // baseline blends slower (0.015); quiet-scene noise stays <0.6%.
+          root.applyDifferSample(self_.camName, b.sum / b.n, 0.015)
+        }
+        b.sum = 0; b.n = 0; b.t0 = now
+      }
+
+      Process {
+        id: regProc
+        // The source references the camera by its loopback RTSP hub URL:
+        // go2rtc rejects ffmpeg source strings containing spaces (camera
+        // names like "Front balcony"), and %20-encoding avoids that.
+        command: ["curl", "-s", "-m", "8", "-X", "PUT",
+                  root.go2rtcApiUrl + "/streams?name=" + encodeURIComponent(self_.streamName)
+                  + "&src=" + encodeURIComponent("ffmpeg:" + root.go2rtcRtspBase + encodeURIComponent(self_.camName) + "#video=mjpeg#width=320")]
+        onExited: function() { if (!self_.stopping) subProc.running = true }
+      }
+      Process {
+        id: subProc
+        // --max-time 1800: a finite lifetime gives a clean reconnect point
+        // even on silent half-open relays; retry backoff covers outages.
+        command: ["curl", "-Ns", "--max-time", "1800",
+                  root.go2rtcApiUrl + "/stream.mjpeg?src=" + encodeURIComponent(self_.streamName)]
+        stdout: SplitParser {
+          splitMarker: "Content-Length:"
+          onRead: function(data) {
+            var m = String(data).match(/^ *(\d+)/)
+            if (m) self_.feed(parseInt(m[1], 10))
+          }
+        }
+        onExited: function() {
+          if (self_.stopping) return
+          self_.retryAttempt += 1
+          retryTimer.interval = Math.min(60000, 2000 * self_.retryAttempt)
+          retryTimer.restart()
+        }
+      }
+      Timer {
+        id: retryTimer
+        onTriggered: self_.connect()
+      }
+      Process {
+        id: delProc
+        command: ["curl", "-s", "-m", "5", "-X", "DELETE",
+                  root.go2rtcApiUrl + "/streams?src=" + encodeURIComponent(self_.streamName)]
+      }
+    }
+  }
 
   // === CAMERA STATE MAP ===
   function setState(streamId, state, detail) {
@@ -2173,6 +2336,15 @@ Panel {
                   root.frigateMaxId = 0
                   root.settingEdited()
                 }
+              }
+
+              Button {
+                width: parent.width
+                iconText: root.alertLive ? "󰈄" : "󰒢"
+                text: root.alertLive ? strings.t("settings.liveOn") : strings.t("settings.liveOff")
+                foreground: root.alertLive ? root.accent : root.dim
+                bordered: root.alertLive
+                onClicked: { root.alertLive = !root.alertLive; root.persist() }
               }
 
               Button {

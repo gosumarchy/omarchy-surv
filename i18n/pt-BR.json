@@ -74,6 +74,8 @@
   "settings.sensLow": "Baixa",
   "settings.sensMedium": "Média",
   "settings.sensHigh": "Alta",
+  "settings.liveOn": "Detecção ao vivo: ativada",
+  "settings.liveOff": "Detecção ao vivo: desativada",
   "settings.cooldown": "Intervalo mínimo (s)",
   "settings.frigate": "URL do Frigate (opcional)",
   "settings.notifyOn": "Notificações: ativadas",

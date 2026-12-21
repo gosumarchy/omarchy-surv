@@ -139,19 +139,24 @@ interval, sensitivity, cooldown, notifications and the Frigate URL — no need
 to leave the panel. Each event kind has its **own sound** (default:
 freedesktop `bell.oga` for motion, `dialog-warning.oga` for person).
 
-Three ways events reach Surv:
+Four ways events reach Surv:
 
-1. **Built-in motion differ** — Surv fetches every watched camera's go2rtc
-   frame (a small re-encoded JPEG) in one **parallel batch** each tick and
-   compares the **compressed byte size** to a slowly blended baseline: a
-   static scene repeats within ~1.3%, movement in the frame changes the JPEG
-   entropy by several percent. A change above the sensitivity preset fires a
-   `motion` event. Works on **any streamed camera, including Xiaomi** (whose
-   relay exposes no event API).
-2. **Frigate events** — set the optional `frigateUrl` setting and Surv polls
+1. **Live stream subscription** (default, `alertLive`) — for every
+   alert-enabled camera, Surv registers a transcoded MJPEG virtual stream in
+   go2rtc (`ffmpeg:…#video=mjpeg`) and subscribes to it persistently. Each
+   frame's byte size is a motion sample, so alerts arrive ~1–2 s after
+   movement starts — vendor-app class latency. Costs ~5% CPU per camera; a
+   45 s warm-up after every (re)connect means producer startup can never
+   fabricate an alert.
+2. **Built-in motion differ (poll fallback)** — if a subscription is
+   unhealthy or `alertLive` is off, Surv falls back to snapshot polling:
+   periodic go2rtc frame fetches (`width=320` re-encode) compared by
+   **compressed byte size** against a slowly blended baseline. A static
+   scene repeats within ~1.3%, movement shifts entropy several percent.
+3. **Frigate events** — set the optional `frigateUrl` and Surv polls
    `/api/events`, mapping real `person` / `sound` / `motion` labels to the
    matching sounds. Cameras must carry the same name in Surv and Frigate.
-3. **Event socket** — anything local can fire a named event:
+4. **Event socket** — anything local can fire a named event:
    ```bash
    echo "person Front balcony" | socat - UNIX-CONNECT:"$XDG_RUNTIME_DIR/omarchy-surv-events.sock"
    ```
@@ -162,7 +167,8 @@ Three ways events reach Surv:
    push automations plug in here. Quick manual checks:
    `omarchy-shell gosumarchy.surv testPerson` / `testMotion`.
 
-Settings: `alertsEnabled` (master switch), `alertPollSec` (sample cadence),
+Settings: `alertsEnabled` (master switch), `alertLive` (live subscriptions vs
+polling), `alertPollSec` (fallback poll cadence),
 `alertSensitivity` (`low` = 5%, `medium` = 3%, `high` = 2% change in
 compressed frame size; measured on real feeds: quiet scenes drift ≤1.3%,
 a person crossing shifts ~4%), `alertCooldownSec` (per camera+kind),

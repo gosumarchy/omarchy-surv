@@ -2,14 +2,18 @@
   "schemaVersion": 1,
   "id": "gosumarchy.surv",
   "name": "Surv",
-  "version": "1.3.2",
+  "version": "1.4.0",
   "author": "gosumarchy",
   "license": "MIT",
   "homepage": "https://github.com/gosumarchy/omarchy-surv",
   "repository": "https://github.com/gosumarchy/omarchy-surv",
-  "description": "Surveillance camera viewer in the bar — any RTSP camera plus Xiaomi cloud via go2rtc, with per-kind motion/person sound alerts",
-  "kinds": ["bar-widget"],
-  "entryPoints": { "barWidget": "CameraWidget.qml" },
+  "description": "Surveillance camera viewer in the bar \u2014 any RTSP camera plus Xiaomi cloud via go2rtc, with per-kind motion/person sound alerts",
+  "kinds": [
+    "bar-widget"
+  ],
+  "entryPoints": {
+    "barWidget": "CameraWidget.qml"
+  },
   "barWidget": {
     "displayName": "Surv",
     "description": "Live feeds from your cameras. Left click to open the panel.",
@@ -27,7 +31,8 @@
       "frigateUrl": "",
       "soundMotion": "/usr/share/sounds/freedesktop/stereo/bell.oga",
       "soundPerson": "/usr/share/sounds/freedesktop/stereo/dialog-warning.oga",
-      "alertsNotify": true
+      "alertsNotify": true,
+      "alertLive": true
     },
     "schema": [
       {
@@ -58,7 +63,11 @@
         "key": "alertSensitivity",
         "type": "string",
         "label": "Motion sensitivity",
-        "options": ["low", "medium", "high"],
+        "options": [
+          "low",
+          "medium",
+          "high"
+        ],
         "defaultValue": "medium"
       },
       {
@@ -69,6 +78,12 @@
         "max": 900,
         "step": 5,
         "defaultValue": 120
+      },
+      {
+        "key": "alertLive",
+        "type": "boolean",
+        "label": "Live stream detection (lower latency)",
+        "defaultValue": true
       },
       {
         "key": "alertsNotify",
@@ -99,7 +114,15 @@
         "type": "string",
         "label": "Xiaomi cloud region",
         "defaultValue": "de",
-        "options": ["de", "cn", "us", "sg", "ru", "tw", "i2"]
+        "options": [
+          "de",
+          "cn",
+          "us",
+          "sg",
+          "ru",
+          "tw",
+          "i2"
+        ]
       },
       {
         "key": "cameras",
@@ -108,16 +131,48 @@
         "items": {
           "type": "object",
           "properties": {
-            "name": { "type": "string", "label": "Name" },
-            "url": { "type": "string", "label": "Playback URL (go2rtc hub)" },
-            "provider": { "type": "string", "label": "Provider", "options": ["cloud", "rtsp", "source"] },
-            "source": { "type": "string", "label": "go2rtc source string (rtsp/tuya/wyze/…)" },
-            "did": { "type": "string", "label": "Xiaomi Device ID (cloud cameras only)" },
-            "model": { "type": "string", "label": "Xiaomi Model" },
-            "thumbnailUrl": { "type": "string", "label": "Snapshot URL" },
-            "alerts": { "type": "boolean", "label": "Alerts for this camera" }
+            "name": {
+              "type": "string",
+              "label": "Name"
+            },
+            "url": {
+              "type": "string",
+              "label": "Playback URL (go2rtc hub)"
+            },
+            "provider": {
+              "type": "string",
+              "label": "Provider",
+              "options": [
+                "cloud",
+                "rtsp",
+                "source"
+              ]
+            },
+            "source": {
+              "type": "string",
+              "label": "go2rtc source string (rtsp/tuya/wyze/\u2026)"
+            },
+            "did": {
+              "type": "string",
+              "label": "Xiaomi Device ID (cloud cameras only)"
+            },
+            "model": {
+              "type": "string",
+              "label": "Xiaomi Model"
+            },
+            "thumbnailUrl": {
+              "type": "string",
+              "label": "Snapshot URL"
+            },
+            "alerts": {
+              "type": "boolean",
+              "label": "Alerts for this camera"
+            }
           },
-          "required": ["name", "url"]
+          "required": [
+            "name",
+            "url"
+          ]
         }
       }
     ]

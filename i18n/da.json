@@ -74,6 +74,8 @@
   "settings.sensLow": "Lav",
   "settings.sensMedium": "Middel",
   "settings.sensHigh": "Høj",
+  "settings.liveOn": "Live-strømdetektering: til",
+  "settings.liveOff": "Live-strømdetektering: fra",
   "settings.cooldown": "Afkøling (s)",
   "settings.frigate": "Frigate-URL (valgfri)",
   "settings.notifyOn": "Notifikationer: til",

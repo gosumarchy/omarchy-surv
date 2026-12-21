@@ -3,6 +3,32 @@
 All notable changes to Surv follow [Keep a Changelog](https://keepachangelog.com/)
 and versioning follows [Semantic Versioning](https://semver.org/).
 
+## 1.4.0 — 2026-12-21
+
+Motion alerts arrive in ~1–2 seconds instead of ~8–15.
+
+### Added
+
+- **Live stream detection.** For every camera with alerts on, Surv now
+  registers a transcoded MJPEG virtual stream in go2rtc
+  (`ffmpeg:<rtsp-hub-url>#video=mjpeg`) and keeps one persistent
+  subscription open. Each frame's `Content-Length` is a motion sample, so
+  alerts fire seconds after movement starts — the same class of latency as
+  the vendor phone app — instead of waiting for the next snapshot poll plus
+  its GOP wait. Measured cost: ~5% CPU per camera on this machine; go2rtc
+  handles H265 decode efficiently. A 45 s post-connect warm-up seeds the
+  baseline silently, so producer startup bursts and viewer churn (mpv
+  joining/leaving) can't fabricate alerts.
+- `alertLive` setting (default on): toggles subscriptions; the batch
+  snapshot differ keeps covering cameras whose subscription is unhealthy.
+- Settings diagnostics now show each camera's sampler: `[live]` or `[poll]`.
+
+### Changed
+
+- Live sampling runs at ~1 s per point, so its baseline blends at 0.015 per
+  sample (quiet scenes measured ≤ 0.6% deviation; every preset threshold is
+  above that).
+
 ## 1.3.2 — 2026-12-17
 
 Faster recovery when a Xiaomi camera drops its stream.

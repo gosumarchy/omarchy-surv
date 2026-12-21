@@ -74,6 +74,8 @@
   "settings.sensLow": "Low",
   "settings.sensMedium": "Medium",
   "settings.sensHigh": "High",
+  "settings.liveOn": "Live stream detection: on",
+  "settings.liveOff": "Live stream detection: off",
   "settings.cooldown": "Cooldown (s)",
   "settings.frigate": "Frigate URL (optional)",
   "settings.notifyOn": "Notifications: on",

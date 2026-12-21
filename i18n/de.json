@@ -74,6 +74,8 @@
   "settings.sensLow": "Niedrig",
   "settings.sensMedium": "Mittel",
   "settings.sensHigh": "Hoch",
+  "settings.liveOn": "Live-Strom-Erkennung: an",
+  "settings.liveOff": "Live-Strom-Erkennung: aus",
   "settings.cooldown": "Abklingzeit (s)",
   "settings.frigate": "Frigate-URL (optional)",
   "settings.notifyOn": "Mitteilungen: an",
