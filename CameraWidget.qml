@@ -139,7 +139,12 @@ Panel {
   }
 
   // === STATE ===
-  property var cameras: setting("cameras", [])
+  // Surv's own virtual streams (live-detection wrappers, dev leftovers that
+  // predate the import filter) must never present as user cameras: filter on
+  // load as belt-and-braces alongside importGo2rtcStreams.
+  property var cameras: setting("cameras", []).filter(function(c) {
+    return !/^surv-(live-|test)/.test(String((c && c.name) || ""))
+  })
 
   property bool go2rtcRunning: false
   property bool go2rtcChecking: false
@@ -1053,6 +1058,8 @@ Panel {
 
     for (var j = 0; j < streams.length; j++) {
       var s = streams[j]
+      // Never import Surv's own virtual streams into the camera list.
+      if (/^surv-(live-|test)/.test(String(s.id || ""))) continue
       var producers = s.producerUrl ? [{url: s.producerUrl}] : []
       var did = "", model = ""
       if (producers.length > 0) {

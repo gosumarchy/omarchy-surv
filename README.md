@@ -148,6 +148,9 @@ Four ways events reach Surv:
    movement starts — vendor-app class latency. Costs ~5% CPU per camera; a
    45 s warm-up after every (re)connect means producer startup can never
    fabricate an alert.
+   *(Internal `surv-live-*` streams are Surv's own machinery and never
+   appear as cameras.)*
+
 2. **Built-in motion differ (poll fallback)** — if a subscription is
    unhealthy or `alertLive` is off, Surv falls back to snapshot polling:
    periodic go2rtc frame fetches (`width=320` re-encode) compared by

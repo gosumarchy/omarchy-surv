@@ -3,6 +3,18 @@
 All notable changes to Surv follow [Keep a Changelog](https://keepachangelog.com/)
 and versioning follows [Semantic Versioning](https://semver.org/).
 
+## 1.4.1 — 2026-12-23
+
+### Fixed
+
+- **Surv's internal helper streams appeared as cameras.** Live motion
+  detection registers virtual streams (`surv-live-<cam>`) in go2rtc; the
+  "import streams from go2rtc" pass then added them back into the camera
+  list, so they showed up in the panel as removable phantom cameras —
+  deleting one just made the detector re-register it. Import now skips any
+  `surv-live-*`/`surv-test*` stream, and such names are also filtered when
+  loading persisted state, cleaning up already-affected configs.
+
 ## 1.4.0 — 2026-12-21
 
 Motion alerts arrive in ~1–2 seconds instead of ~8–15.
