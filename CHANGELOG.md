@@ -3,6 +3,28 @@
 All notable changes to Surv follow [Keep a Changelog](https://keepachangelog.com/)
 and versioning follows [Semantic Versioning](https://semver.org/).
 
+## 1.4.2 — 2026-12-23
+
+Security review follow-ups (marketplace reviewer findings).
+
+### Fixed
+
+- **Live-route collisions between camera names.** The virtual stream name
+  was a sanitize-only slug, so distinct camera names differing solely in
+  punctuation (`Front balcony` vs `Front/balcony`) would share one go2rtc
+  route: a subscription could read one camera while attributing motion to
+  the other, and unwatching either deleted the shared route. Route names
+  now carry a stable hash of the exact camera name.
+- **Xiaomi allowlist strictening.** URL validation now parses the real
+  hostname between the scheme and the first path/query/fragment/port
+  delimiter, and rejects control characters, whitespace, backslashes, and
+  embedded credentials outright — closing string-fragment bypasses such as
+  `evil.com\u0000.xiaomi.com`.
+- **QR image redirects are policy-checked.** The Image loader follows
+  redirects that QML cannot observe, so the QR URL is now pre-flighted
+  with curl: it reaches the Image loader only when the full redirect chain
+  ends with 200 on an allowlisted Xiaomi host.
+
 ## 1.4.1 — 2026-12-23
 
 ### Fixed

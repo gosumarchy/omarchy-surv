@@ -467,6 +467,14 @@ Panel {
     liveSubs = liveSubs.slice()
   }
 
+  // djb2 over the exact name; collision-resistant route identity without
+  // depending on characters go2rtc or the shell dislike.
+  function nameHash(s) {
+    var h = 5381
+    for (var i = 0; i < s.length; i++) h = ((h * 33) ^ s.charCodeAt(i)) >>> 0
+    return h.toString(36)
+  }
+
   function liveHealthyFor(name) {
     for (var i = 0; i < liveSubs.length; i++) {
       var s = liveSubs[i]
@@ -481,7 +489,10 @@ Panel {
       id: self_
       width: 0; height: 0; visible: false
       property string camName: ""
-      readonly property string streamName: "surv-live-" + camName.replace(/[^\w.-]/g, "_")
+      // Route name must be collision-proof: sanitizing alone would merge
+      // distinct camera names ("Front balcony" vs "Front/balcony") onto one
+      // go2rtc route, so a stable hash of the exact name is appended.
+      readonly property string streamName: "surv-live-" + camName.replace(/[^\w.-]/g, "_") + "-" + root.nameHash(camName)
       property real lastSampleAt: 0
       property real startedAt: 0
       property int retryAttempt: 0
@@ -821,18 +832,25 @@ Panel {
   function cancelQrLogin() {
     qrWaiting = false; qrStatus = ""
     qrImageUrl = ""
+    if (qrProbeProc.running) qrProbeProc.running = false
     if (qrPollProc.running) qrPollProc.running = false
     if (qrLocationProc.running) qrLocationProc.running = false
   }
   // The login endpoints hand back follow-up URLs (QR image, long-poll,
   // redirect target). Never let a response redirect the plugin off the
   // Xiaomi domain — a bad payload must not become an arbitrary request.
+  // Strict parse: reject control characters, whitespace, embedded
+  // credentials, and backslashes outright (string-fragment tricks like
+  // "evil.com%00.xiaomi.com" must not survive), then check the real
+  // hostname between the scheme and the first path/query/fragment/port
+  // delimiter.
   function xiaomiUrlAllowed(u) {
     var s = String(u || "")
     if (s.indexOf("https://") !== 0) return false
-    var rest = s.substring(8)
-    var host = rest.split("/")[0].split("@").pop().split(":")[0].toLowerCase()
-    return host === "xiaomi.com" || host.endsWith(".xiaomi.com")
+    if (/[\s\x00-\x1f\x7f\\@]/.test(s)) return false
+    var host = s.substring(8).split(/[/?#:]/)[0].toLowerCase()
+    return host === "xiaomi.com" || (host.length > 11 && host.endsWith(".xiaomi.com") &&
+        /^[a-z0-9.-]+$/.test(host))
   }
   function onQrUrlsReceived(data) {
     if (!data.qr || !data.lp || !xiaomiUrlAllowed(data.qr) || !xiaomiUrlAllowed(data.lp)) {
@@ -840,9 +858,12 @@ Panel {
       micamError = "QR service refused."
       return
     }
-    // The QR image loads natively through Qt's network stack (Image below),
-    // so there is no download step: start polling right away.
-    qrImageUrl = data.qr
+    // The QR image loads through Qt's network stack (Image below), which
+    // follows redirects we cannot intercept — so pre-fly the exact URL with
+    // curl first: only if the full redirect chain ends 200 on an allowed
+    // Xiaomi host do we hand it to the Image loader.
+    qrProbeProc.currentUrl = data.qr
+    qrProbeProc.running = true
     qrPollUrl = data.lp
     qrStatus = "Scan with your phone…"
     qrPollAttempt = 0
@@ -1392,6 +1413,30 @@ Panel {
         if (d.qr && d.lp) onQrUrlsReceived(d)
         else { qrWaiting = false; qrStatus = ""; micamError = "QR service returned no URL." }
       } catch (e) { qrWaiting = false; qrStatus = ""; micamError = "QR response invalid." }
+    }
+  }
+
+  // Pre-flight for the QR image URL: follows the redirect chain (bounded)
+  // without transferring the body, and the Image loader only gets the URL
+  // when the chain ends with 200 on an allowlisted Xiaomi host.
+  Process {
+    id: qrProbeProc
+    property string currentUrl: ""
+    command: ["curl", "-s", "-L", "--max-redirs", "4", "-m", "10",
+              "--max-filesize", "262144", "-o", "/dev/null",
+              "-w", "%{url_effective} %{http_code}", currentUrl]
+    stdout: StdioCollector { waitForEnd: true }
+    onExited: function(code) {
+      if (!root.qrWaiting || root.qrImageUrl.length > 0) return
+      var m = String(stdout.text).trim().match(/(\S+) (\d+)$/)
+      if (code === 0 && m && parseInt(m[2], 10) === 200 && root.xiaomiUrlAllowed(m[1])) {
+        root.qrImageUrl = currentUrl
+      } else {
+        root.qrWaiting = false; root.qrStatus = ""
+        root.qrImageUrl = ""
+        if (qrPollProc.running) qrPollProc.running = false
+        root.micamError = "QR image redirect refused."
+      }
     }
   }
 
